@@ -1,13 +1,14 @@
 (function () {
   const DEFAULT_VERSION = '0.7.3';
   const REPO = 'Open-Foundation-Org/OpenTermius';
+  const MS_STORE_URL = 'https://apps.microsoft.com/store/detail/9NWD5QF1C876?cid=DevShareMCLPCS';
   const RELEASE_BASE = `https://github.com/${REPO}/releases/download/v${DEFAULT_VERSION}`;
 
   const fallbackAssets = {
     version: DEFAULT_VERSION,
-    mac: `${RELEASE_BASE}/OpenTermius_${DEFAULT_VERSION}_macOS_aarch64.dmg`,
-    win: `${RELEASE_BASE}/OpenTermius_${DEFAULT_VERSION}_windows_x64-setup.exe`,
-    android: `${RELEASE_BASE}/OpenTermius_${DEFAULT_VERSION}_android_universal.apk`
+    mac: `${RELEASE_BASE}/OpenTermius_${DEFAULT_VERSION}_aarch64.dmg`,
+    winExe: `${RELEASE_BASE}/opentermius_${DEFAULT_VERSION}_x64-setup.exe`,
+    android: `${RELEASE_BASE}/app-universal-release.apk`
   };
 
   function detectPlatform() {
@@ -21,27 +22,46 @@
   function applyDownloadLinks(assets) {
     const heroBtn = document.getElementById('hero-download-btn');
     const heroLabel = document.getElementById('hero-download-label');
+    const heroAltLink = document.getElementById('hero-alt-link');
+    const winStoreLink = document.getElementById('dl-win-store');
+    const winExeLink = document.getElementById('dl-win-exe');
     const macLink = document.getElementById('dl-mac');
-    const winLink = document.getElementById('dl-win');
     const androidLink = document.getElementById('dl-android');
 
+    if (winStoreLink) winStoreLink.href = MS_STORE_URL;
+    if (winExeLink) winExeLink.href = assets.winExe;
     if (macLink) macLink.href = assets.mac;
-    if (winLink) winLink.href = assets.win;
     if (androidLink) androidLink.href = assets.android;
+
+    document.querySelectorAll('[data-version-text]').forEach((el) => {
+      el.textContent = `v${assets.version}`;
+    });
 
     const platform = detectPlatform();
     if (heroBtn && heroLabel) {
-      if (platform === 'mac') {
+      if (platform === 'win') {
+        heroBtn.href = MS_STORE_URL;
+        heroBtn.target = '_blank';
+        heroBtn.rel = 'noopener';
+        heroLabel.textContent = 'Get OpenTermius on Microsoft Store';
+        if (heroAltLink) {
+          heroAltLink.href = '#download';
+          heroAltLink.textContent = 'Prefer a standalone .exe or other OS?';
+        }
+      } else if (platform === 'mac') {
         heroBtn.href = assets.mac;
-        heroLabel.textContent = `Download v${assets.version} for macOS`;
-      } else if (platform === 'win') {
-        heroBtn.href = assets.win;
-        heroLabel.textContent = `Download v${assets.version} for Windows`;
+        heroBtn.removeAttribute('target');
+        heroBtn.removeAttribute('rel');
+        heroLabel.textContent = `Download OpenTermius v${assets.version} for macOS`;
       } else if (platform === 'android') {
         heroBtn.href = assets.android;
-        heroLabel.textContent = `Download v${assets.version} for Android`;
+        heroBtn.removeAttribute('target');
+        heroBtn.removeAttribute('rel');
+        heroLabel.textContent = `Download OpenTermius v${assets.version} for Android`;
       } else {
         heroBtn.href = '#download';
+        heroBtn.removeAttribute('target');
+        heroBtn.removeAttribute('rel');
         heroLabel.textContent = `Download OpenTermius v${assets.version}`;
       }
     }
@@ -49,7 +69,7 @@
 
   applyDownloadLinks(fallbackAssets);
 
-  // Hydrate direct installer URLs from GitHub Releases API
+  // Hydrate direct installer URLs from latest GitHub release
   fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => {
@@ -62,12 +82,12 @@
       applyDownloadLinks({
         version: ver,
         mac: findUrl('.dmg') || fallbackAssets.mac,
-        win: findUrl('.exe') || fallbackAssets.win,
+        winExe: findUrl('.exe') || fallbackAssets.winExe,
         android: findUrl('.apk') || fallbackAssets.android
       });
     })
     .catch(() => {
-      // Keep v0.7.0 fallback URLs when offline or rate-limited
+      // Keep fallback release URLs when offline or rate-limited
     });
 
   // Sticky Header Separation on Scroll
@@ -80,7 +100,7 @@
     window.addEventListener('scroll', syncScroll, { passive: true });
   }
 
-  // Interactive Showcase Tabs
+  // Interactive Workbench Tabs
   const tabBtns = Array.from(document.querySelectorAll('[data-tab]'));
   const panes = Array.from(document.querySelectorAll('[data-pane]'));
   const toggleBtn = document.getElementById('showcase-toggle');
@@ -88,9 +108,9 @@
   const showcaseEl = document.getElementById('showcase');
 
   const statusLabels = [
-    'Team Live SSH: 1-click Remote Control and Rejoin over WebSocket relay',
-    'Native Rust engine: Ed25519 keygen, local/SOCKS5 tunnels, and SFTP',
-    'Gateway Admin Console: manage users, team vaults, and active devices',
+    'Team live SSH: approve View or Control requests while keeping keys local',
+    'Dual-pane SFTP: browse local and remote folders across pooled russh channels',
+    'Vaults and tunnels: client-sealed AES-256-GCM storage with local and SOCKS5 forwards',
     'Android app: foreground keep-alive, Focus Mode, and 2x7 extra keys'
   ];
 
@@ -105,6 +125,7 @@
       const isMatch = i === idx;
       btn.classList.toggle('active', isMatch);
       btn.setAttribute('aria-selected', String(isMatch));
+      btn.setAttribute('tabindex', isMatch ? '0' : '-1');
     });
     panes.forEach((pane, i) => {
       pane.classList.toggle('active', i === idx);
@@ -126,10 +147,18 @@
     }
   }
 
-  tabBtns.forEach((btn) => {
+  tabBtns.forEach((btn, i) => {
     btn.addEventListener('click', () => {
-      const idx = Number(btn.getAttribute('data-tab'));
-      showTab(idx);
+      showTab(Number(btn.getAttribute('data-tab')));
+      syncTimer();
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      e.preventDefault();
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      const next = (i + delta + tabBtns.length) % tabBtns.length;
+      showTab(next);
+      tabBtns[next].focus();
       syncTimer();
     });
   });
@@ -154,19 +183,45 @@
     stageObserver.observe(showcaseEl);
   }
 
+  // Self-host Segmented Command Tabs
+  const cmdTabs = Array.from(document.querySelectorAll('[data-cmd-tab]'));
+  const cmdPanes = Array.from(document.querySelectorAll('[data-cmd-pane]'));
+
+  function showCmdTab(idx) {
+    cmdTabs.forEach((btn, i) => {
+      const isMatch = i === idx;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-selected', String(isMatch));
+    });
+    cmdPanes.forEach((pane, i) => {
+      pane.classList.toggle('active', i === idx);
+    });
+  }
+
+  cmdTabs.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      showCmdTab(Number(btn.getAttribute('data-cmd-tab')));
+    });
+  });
+
   // Copy-to-Clipboard Buttons
   document.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetId = btn.getAttribute('data-copy');
       const codeEl = targetId ? document.getElementById(targetId) : null;
       if (!codeEl) return;
-      navigator.clipboard.writeText(codeEl.textContent.trim()).then(() => {
+      const text = codeEl.textContent.trim();
+      const markCopied = () => {
         const prev = btn.textContent;
         btn.textContent = 'Copied';
         setTimeout(() => {
           btn.textContent = prev;
         }, 1600);
-      });
+      };
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(markCopied).catch(() => {});
+      }
     });
   });
 
@@ -181,7 +236,7 @@
           }
         });
       },
-      { threshold: 0.1 }
+      { threshold: 0.08 }
     );
     document.querySelectorAll('.reveal').forEach((el) => revealObserver.observe(el));
   } else {

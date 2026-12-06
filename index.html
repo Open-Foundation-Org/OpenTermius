@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenTermius — Open-Source SSH &amp; SFTP Client with Team Vaults</title>
-  <meta name="description" content="Open-source, self-hostable SSH and SFTP client for macOS, Windows, and Android. Encrypted Team Vaults, live terminal sharing, SSH tunnels, and Gateway Admin Console." />
+  <title>OpenTermius | Open-source SSH and SFTP client with team vaults</title>
+  <meta name="description" content="Open-source SSH and SFTP client for Windows (Microsoft Store and standalone installer), macOS, Android, and Linux. Includes AES-256-GCM team vaults, live terminal sharing, and a self-hosted Gateway." />
   <link rel="canonical" href="https://open-foundation-org.github.io/OpenTermius/" />
-  <meta property="og:title" content="OpenTermius v0.7.3" />
-  <meta property="og:description" content="Self-hosted SSH and SFTP client with AES-256-GCM Team Vaults, live terminal sharing, and native Rust engine." />
+  <meta property="og:title" content="OpenTermius v0.7.3 | Open-source SSH and SFTP client" />
+  <meta property="og:description" content="Self-hosted SSH and SFTP client for Windows, macOS, Android, and Linux with AES-256-GCM team vaults, live terminal sharing, and a native Rust engine." />
   <meta property="og:image" content="https://open-foundation-org.github.io/OpenTermius/icon-256.png" />
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -21,236 +21,410 @@
       <a class="brand" href="#">
         <img src="icon.svg" alt="OpenTermius logo" />
         <span>OpenTermius</span>
-        <span class="brand-version mono">v0.7.3</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#download">Download</a>
         <a class="hide-mobile" href="#features">Features</a>
         <a class="hide-mobile" href="#self-host">Self-host</a>
         <a class="hide-mobile" href="#compare">Compare</a>
-        <a href="#download">Download</a>
+        <a class="hide-mobile" href="#docs">Docs</a>
       </nav>
       <a class="nav-gh" href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+        </svg>
         <span>GitHub</span>
       </a>
     </div>
   </header>
 
   <main>
-    <div class="hero wrap">
-      <h1>
-        Native Rust SSH with<br />
-        <span class="hero-accent">Team Vaults and Live Relay.</span>
-      </h1>
-      <p class="hero-sub">
-        Fast SSH, SFTP, and port forwarding for macOS, Windows, and Android. Sync encrypted vaults on your own server with no paywall.
-      </p>
-      <div class="hero-actions">
-        <a
-          class="btn-primary"
-          id="hero-download-btn"
-          href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/OpenTermius_0.7.3_macOS_aarch64.dmg"
-        >
-          <span id="hero-download-label">Download OpenTermius v0.7.3</span>
-          <span class="mono" aria-hidden="true">↓</span>
-        </a>
-        <div class="hero-alt-links">
-          <a href="#download">All platforms (macOS, Windows, Android)</a>
-          <a href="#self-host">Deploy self-hosted Gateway</a>
+    <div class="hero-stage">
+      <div class="wrap">
+        <div class="hero">
+          <h1>Fast SSH and shared vaults without a paywall</h1>
+          <p class="hero-sub">
+            Connect from Windows, macOS, Android, and Linux with native Rust SSH, client-encrypted team vaults, and live session sharing.
+          </p>
+          <div class="hero-cta-wrap">
+            <a class="btn-primary" id="hero-download-btn" href="#download">
+              <span id="hero-download-label">Download OpenTermius v0.7.3</span>
+              <span class="mono" aria-hidden="true">↓</span>
+            </a>
+            <p class="hero-meta">
+              <span data-version-text>v0.7.3</span> · Apache-2.0 open source · <a id="hero-alt-link" href="#download">All platforms and installers</a>
+            </p>
+          </div>
+        </div>
+
+        <div class="workbench" id="showcase">
+          <div class="wb-topbar">
+            <div class="wb-dots" aria-hidden="true">
+              <span class="wb-dot"></span>
+              <span class="wb-dot"></span>
+              <span class="wb-dot"></span>
+            </div>
+            <div class="wb-tabs" role="tablist" aria-label="OpenTermius capabilities">
+              <button type="button" class="wb-tab active" id="tab-0" data-tab="0" role="tab" aria-selected="true" aria-controls="pane-0">Live team SSH</button>
+              <button type="button" class="wb-tab" id="tab-1" data-tab="1" role="tab" aria-selected="false" aria-controls="pane-1">Dual-pane SFTP</button>
+              <button type="button" class="wb-tab" id="tab-2" data-tab="2" role="tab" aria-selected="false" aria-controls="pane-2">Vaults and tunnels</button>
+              <button type="button" class="wb-tab" id="tab-3" data-tab="3" role="tab" aria-selected="false" aria-controls="pane-3">Android keep-alive</button>
+            </div>
+          </div>
+
+          <div class="wb-pane active" id="pane-0" data-pane="0" role="tabpanel" aria-labelledby="tab-0">
+            <div class="wb-terminal mono">
+              <div class="term-head">
+                <span class="term-title">prod-k8s-worker-01</span>
+                <span>russh · Blind WebSocket relay</span>
+              </div>
+              <div class="term-lines">
+                <div><span class="term-prompt">deploy@prod-k8s-worker-01:~$</span> kubectl get pods -n gateway</div>
+                <div class="term-muted">NAME                           READY   STATUS    RESTARTS   AGE</div>
+                <div>opentermius-api-7f94b6-k2p9m   1/1     Running   0          14d</div>
+                <div>opentermius-web-58b7c9-x4q1n   1/1     Running   0          14d</div>
+                <div><span class="term-prompt">deploy@prod-k8s-worker-01:~$</span> <span class="term-ok">Dika requested View access · Approved</span></div>
+              </div>
+              <div class="term-foot">
+                <span>Wisnu (Control) · Dika (View)</span>
+                <span class="term-ok">Rejoin ready</span>
+              </div>
+            </div>
+            <div class="wb-copy">
+              <h3>Share active sessions on demand</h3>
+              <p>Teammates request View or Control access directly from the Hosts list. Your SSH key stays on your device while frames stream through the relay.</p>
+              <ul class="wb-list">
+                <li>Approve or revoke remote access in one click</li>
+                <li>Rejoin an active shared session if your tab closes</li>
+                <li>Close remote viewers automatically when you stop sharing</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="wb-pane" id="pane-1" data-pane="1" role="tabpanel" aria-labelledby="tab-1">
+            <div class="wb-terminal mono">
+              <div class="term-head">
+                <span class="term-title">SFTP file manager</span>
+                <span>Pooled russh-sftp channel</span>
+              </div>
+              <div class="term-split">
+                <div class="term-col">
+                  <div class="term-col-head">Local ~/releases</div>
+                  <div class="term-entry"><span>opentermius-api</span><span>18.4 MB</span></div>
+                  <div class="term-entry"><span>000001_init.up.sql</span><span>14.2 KB</span></div>
+                  <div class="term-entry"><span>.env.production</span><span>1.1 KB</span></div>
+                </div>
+                <div class="term-col">
+                  <div class="term-col-head">Remote /srv/opentermius</div>
+                  <div class="term-entry"><span>opentermius-api</span><span class="term-ok">Synced</span></div>
+                  <div class="term-entry"><span>migrations/</span><span>dir</span></div>
+                  <div class="term-entry"><span>gateway.service</span><span>640 B</span></div>
+                </div>
+              </div>
+              <div class="term-foot">
+                <span>Local to remote or cross-host copy</span>
+                <span class="term-ok">Hidden dotfiles visible</span>
+              </div>
+            </div>
+            <div class="wb-copy">
+              <h3>Transfer files across two panes</h3>
+              <p>Browse local folders beside remote servers or connect two SSH hosts side by side without re-authenticating on every folder click.</p>
+              <ul class="wb-list">
+                <li>Copy, move, rename, and delete multiple files at once</li>
+                <li>Toggle hidden dotfiles per pane in one click</li>
+                <li>Reuse pooled SFTP channels across tabs</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="wb-pane" id="pane-2" data-pane="2" role="tabpanel" aria-labelledby="tab-2">
+            <div class="wb-terminal mono">
+              <div class="term-head">
+                <span class="term-title">Vault and port forwards</span>
+                <span>AES-256-GCM · Client-sealed</span>
+              </div>
+              <div class="term-table">
+                <div class="term-row">
+                  <span>Vault: Infra Production (5 members)</span>
+                  <span class="term-ok">Encrypted locally</span>
+                </div>
+                <div class="term-row">
+                  <span>Keychain: prod-deploy (Ed25519)</span>
+                  <span class="term-ok">Valid PEM</span>
+                </div>
+                <div class="term-row">
+                  <span>Local (-L): 127.0.0.1:5432 to db:5432</span>
+                  <span class="term-ok">Forwarding</span>
+                </div>
+                <div class="term-row">
+                  <span>Dynamic (-D): SOCKS5 127.0.0.1:1080</span>
+                  <span class="term-ok">Listening</span>
+                </div>
+              </div>
+              <div class="term-foot">
+                <span>Offline queue ready</span>
+                <span class="term-ok">Zero server decryption</span>
+              </div>
+            </div>
+            <div class="wb-copy">
+              <h3>Encrypt secrets before they leave your device</h3>
+              <p>OpenTermius seals hosts, SSH keys, identities, snippets, and tunnel rules using WebCrypto AES-256-GCM before syncing with your Gateway.</p>
+              <ul class="wb-list">
+                <li>Generate Ed25519 or RSA-4096 keys natively</li>
+                <li>Forward local ports and dynamic SOCKS5 proxies</li>
+                <li>Keep editing offline and sync when back online</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="wb-pane" id="pane-3" data-pane="3" role="tabpanel" aria-labelledby="tab-3">
+            <div class="wb-terminal mono">
+              <div class="term-head">
+                <span class="term-title">Android SSH workspace</span>
+                <span>Foreground keep-alive active</span>
+              </div>
+              <div class="term-table">
+                <div class="term-row">
+                  <span>2 SSH tabs open in background</span>
+                  <span class="term-ok">WakeLock active</span>
+                </div>
+                <div class="term-row">
+                  <span>Focus Mode and unbuffered IME</span>
+                  <span class="term-ok">Enabled</span>
+                </div>
+              </div>
+              <div class="key-grid" aria-label="Android extra terminal keys preview">
+                <span class="key-cell">ESC</span>
+                <span class="key-cell">/</span>
+                <span class="key-cell">-</span>
+                <span class="key-cell">HOME</span>
+                <span class="key-cell">UP</span>
+                <span class="key-cell">END</span>
+                <span class="key-cell">PGUP</span>
+                <span class="key-cell">TAB</span>
+                <span class="key-cell">CTRL</span>
+                <span class="key-cell">ALT</span>
+                <span class="key-cell">LEFT</span>
+                <span class="key-cell">DOWN</span>
+                <span class="key-cell">RIGHT</span>
+                <span class="key-cell">PGDN</span>
+              </div>
+              <div class="term-foot">
+                <span>Zero ads · Zero trackers</span>
+                <span class="term-ok">Screen-lock resilient</span>
+              </div>
+            </div>
+            <div class="wb-copy">
+              <h3>Built for real mobile terminals</h3>
+              <p>An Android foreground service holds connections steady when your screen locks or you switch apps, paired with a 2x7 extra-keys bar.</p>
+              <ul class="wb-list">
+                <li>Unbuffered software keyboard input with Ctrl and Alt</li>
+                <li>Collapse headers with Focus Mode on small screens</li>
+                <li>Touch selection handles for fast copy and paste</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="wb-footer">
+            <span id="showcase-status">Team live SSH: approve View or Control requests while keeping keys local</span>
+            <button type="button" class="ghost-btn" id="showcase-toggle">Pause preview</button>
+          </div>
         </div>
       </div>
     </div>
 
-    <div class="showcase-wrap wrap reveal" id="showcase">
-      <div class="showcase-card">
-        <div class="showcase-tabs" role="tablist" aria-label="Product capabilities">
-          <button type="button" class="tab-btn active" data-tab="0" role="tab" aria-selected="true">Live team relay</button>
-          <button type="button" class="tab-btn" data-tab="1" role="tab" aria-selected="false">SSH, tunnels &amp; SFTP</button>
-          <button type="button" class="tab-btn" data-tab="2" role="tab" aria-selected="false">Gateway console</button>
-          <button type="button" class="tab-btn" data-tab="3" role="tab" aria-selected="false">Android mobile</button>
+    <section id="download">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <h2>Download OpenTermius <span data-version-text>v0.7.3</span></h2>
+          <p>Native apps built with Tauri v2 and Rust. Free for personal and team use.</p>
         </div>
 
-        <div class="showcase-stage">
-          <div class="stage-pane active" data-pane="0">
-            <div class="mock-window">
-              <div class="mock-titlebar">
-                <span class="mock-dots"><span class="mock-dot online"></span> Team Live SSH</span>
-                <span class="mono">Blind WebSocket relay</span>
+        <div class="hairline-grid cols-3 reveal">
+          <article class="grid-cell">
+            <div>
+              <div class="dl-head-row">
+                <svg class="os-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M2 3.5L11 2.2V11H2V3.5ZM12.5 2L22 0.7V11H12.5V2ZM2 12.5H11V21.8L2 20.5V12.5ZM12.5 12.5H22V23.3L12.5 22V12.5Z"/>
+                </svg>
+                <h3>Windows</h3>
               </div>
-              <div class="mock-body">
-                <div class="mock-row">
-                  <div>
-                    <strong>prod-k8s-worker-01</strong>
-                    <div class="meta-note mono">Wisnu · macOS Desktop · 2 connected</div>
-                  </div>
-                  <span class="status-ok mono">Rejoin (Control)</span>
-                </div>
-                <div class="mock-row">
-                  <div>
-                    <strong>db-primary-02</strong>
-                    <div class="meta-note mono">Dika · Android Device</div>
-                  </div>
-                  <span class="mono">Request View</span>
-                </div>
-              </div>
+              <p>Install from Microsoft Store for automatic updates and trusted signing, or grab the standalone installer.</p>
+              <p class="dl-spec mono">Windows 10 and 11 (x64) · Store or NSIS .exe</p>
             </div>
-            <div class="pane-copy">
-              <h3>Share live SSH sessions on demand</h3>
-              <p>Teammates request View or Control access right from the Hosts screen. Your SSH connection stays on your device while frames stream through the relay.</p>
-              <ul class="pane-list">
-                <li>Real-time approval popup for host owners</li>
-                <li>One-click Rejoin if you close your tab</li>
-                <li>Live participant avatars and typing indicator</li>
-              </ul>
+            <div class="dl-actions">
+              <a
+                class="btn-card"
+                id="dl-win-store"
+                href="https://apps.microsoft.com/store/detail/9NWD5QF1C876?cid=DevShareMCLPCS"
+                target="_blank"
+                rel="noopener"
+              >
+                <span>Get from Microsoft Store</span>
+                <span class="mono" aria-hidden="true">↗</span>
+              </a>
+              <a
+                class="alt-dl-link"
+                id="dl-win-exe"
+                href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/opentermius_0.7.3_x64-setup.exe"
+              >
+                Or download standalone installer (.exe)
+              </a>
             </div>
-          </div>
+          </article>
 
-          <div class="stage-pane" data-pane="1">
-            <div class="mock-window">
-              <div class="mock-titlebar">
-                <span class="mock-dots"><span class="mock-dot online"></span> Native russh &amp; SFTP</span>
-                <span class="mono">Quick Connect ⌘K</span>
+          <article class="grid-cell">
+            <div>
+              <div class="dl-head-row">
+                <svg class="os-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="4 17 10 11 4 5"></polyline>
+                  <line x1="12" y1="19" x2="20" y2="19"></line>
+                </svg>
+                <h3>macOS</h3>
               </div>
-              <div class="mock-body mono">
-                <div class="mock-row">
-                  <span>ssh-keygen (Ed25519 / RSA-4096)</span>
-                  <span class="status-ok">Valid PEM</span>
-                </div>
-                <div class="mock-row">
-                  <span>Tunnel 127.0.0.1:5432 → db:5432</span>
-                  <span class="status-ok">Active</span>
-                </div>
-                <div class="mock-row">
-                  <span>SFTP /etc/opentermius (rename, dotfiles)</span>
-                  <span class="status-ok">Ready</span>
-                </div>
-              </div>
+              <p>Native Apple Silicon app with split terminal panes, dual-pane SFTP, SSH tunnels, and built-in app updates.</p>
+              <p class="dl-spec mono">macOS 13 or newer (Apple Silicon) · .dmg</p>
             </div>
-            <div class="pane-copy">
-              <h3>Built-in keygen, tunnels, and SFTP</h3>
-              <p>Generate real Ed25519 or RSA-4096 keys, forward local or SOCKS5 ports over SSH, and manage remote files in a dual-pane browser.</p>
-              <ul class="pane-list">
-                <li>Keyboard navigation in Quick Connect and Split Picker</li>
-                <li>Local (-L) and Dynamic SOCKS5 (-D) port forwarding</li>
-                <li>Rename files, toggle dotfiles, and drag-and-drop transfer</li>
-              </ul>
+            <div class="dl-actions">
+              <a
+                class="btn-card"
+                id="dl-mac"
+                href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/OpenTermius_0.7.3_aarch64.dmg"
+              >
+                <span>Download for macOS (.dmg)</span>
+                <span class="mono" aria-hidden="true">↓</span>
+              </a>
+              <a
+                class="alt-dl-link"
+                href="https://github.com/Open-Foundation-Org/OpenTermius/releases/latest"
+                target="_blank"
+                rel="noopener"
+              >
+                View updater bundles on GitHub
+              </a>
             </div>
-          </div>
+          </article>
 
-          <div class="stage-pane" data-pane="2">
-            <div class="mock-window">
-              <div class="mock-titlebar">
-                <span class="mock-dots"><span class="mock-dot online"></span> Gateway Admin Console</span>
-                <span class="mono">AES-256-GCM</span>
+          <article class="grid-cell">
+            <div>
+              <div class="dl-head-row">
+                <svg class="os-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="2" width="12" height="20" rx="2"></rect>
+                  <line x1="12" y1="18" x2="12.01" y2="18"></line>
+                </svg>
+                <h3>Android</h3>
               </div>
-              <div class="mock-body mono">
-                <div class="mock-row">
-                  <span>Online devices: 3</span>
-                  <span class="status-ok">Active SSH: 2</span>
-                </div>
-                <div class="mock-row">
-                  <span>Team Vault: Infra Production</span>
-                  <span class="status-ok">5 members</span>
-                </div>
-                <div class="mock-row">
-                  <span>Offline queue fallback</span>
-                  <span class="status-ok">Auto-sync</span>
-                </div>
-              </div>
+              <p>Keep SSH connections alive when your screen locks. Includes Focus Mode, touch selection, and 2x7 extra keys.</p>
+              <p class="dl-spec mono">Android 8.0 or newer (ARM64 and x86_64) · .apk</p>
             </div>
-            <div class="pane-copy">
-              <h3>Self-hosted sync you control</h3>
-              <p>Run the Go + PostgreSQL Gateway on your own server. Vault secrets are encrypted on your device before sync, and offline edits queue automatically.</p>
-              <ul class="pane-list">
-                <li>Invite teammates by email with self-service password setup</li>
-                <li>Manage Team Vault members and roles</li>
-                <li>Automatic offline local cache and reconnect sync</li>
-              </ul>
+            <div class="dl-actions">
+              <a
+                class="btn-card"
+                id="dl-android"
+                href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/app-universal-release.apk"
+              >
+                <span>Download for Android (.apk)</span>
+                <span class="mono" aria-hidden="true">↓</span>
+              </a>
+              <a
+                class="alt-dl-link"
+                href="https://github.com/Open-Foundation-Org/OpenTermius/releases/latest"
+                target="_blank"
+                rel="noopener"
+              >
+                Verify checksums on GitHub Releases
+              </a>
             </div>
-          </div>
-
-          <div class="stage-pane" data-pane="3">
-            <div class="mock-window">
-              <div class="mock-titlebar">
-                <span class="mock-dots"><span class="mock-dot online"></span> Android Foreground Service</span>
-                <span class="mono">WakeLock active</span>
-              </div>
-              <div class="mock-body mono">
-                <div class="mock-row">
-                  <span>2 active SSH sessions</span>
-                  <span class="status-ok">Keep-Alive</span>
-                </div>
-                <div class="mock-row">
-                  <span>Focus Mode &amp; 2x7 Extra Keys</span>
-                  <span class="status-ok">ESC TAB CTRL ↑↓</span>
-                </div>
-              </div>
-            </div>
-            <div class="pane-copy">
-              <h3>Reliable SSH on Android</h3>
-              <p>Keep SSH connections alive when your screen locks or you switch apps. Collapse headers with Focus Mode and type fast with 2x7 extra keys.</p>
-              <ul class="pane-list">
-                <li>Unbuffered IME input for smooth typing</li>
-                <li>Touch selection handles with Copy and Paste</li>
-                <li>Zero ads, zero trackers, Apache-2.0 licensed</li>
-              </ul>
-            </div>
-          </div>
+          </article>
         </div>
 
-        <div class="showcase-bar">
-          <span id="showcase-status">Team Live SSH: 1-click Remote Control and Rejoin over WebSocket relay</span>
-          <button type="button" class="ghost-btn" id="showcase-toggle">Pause preview</button>
+        <div class="hairline-grid cols-3 install-strip reveal">
+          <div class="grid-cell">
+            <div>
+              <h3>macOS Gatekeeper note</h3>
+              <p>If macOS flags the un-notarized build, drag <code>OpenTermius.app</code> into Applications and run this once:</p>
+            </div>
+            <div class="cmd-box">
+              <code id="cmd-xattr">xattr -cr /Applications/OpenTermius.app</code>
+              <button type="button" class="ghost-btn" data-copy="cmd-xattr">Copy</button>
+            </div>
+          </div>
+
+          <div class="grid-cell">
+            <div>
+              <h3>Windows installation</h3>
+              <p>Installing from Microsoft Store skips SmartScreen prompts and keeps the app updated automatically.</p>
+            </div>
+            <p class="hero-meta">
+              Using the standalone <code>.exe</code>? Choose More info then Run anyway if Windows SmartScreen appears.
+            </p>
+          </div>
+
+          <div class="grid-cell">
+            <div>
+              <h3>Linux and source builds</h3>
+              <p>Compile native Linux binaries directly from source with Rust and Tauri v2, or verify our build workflows.</p>
+            </div>
+            <a
+              class="alt-dl-link"
+              href="https://github.com/Open-Foundation-Org/OpenTermius#building-from-source"
+              target="_blank"
+              rel="noopener"
+            >
+              Read source build instructions
+            </a>
+          </div>
         </div>
       </div>
-    </div>
+    </section>
 
     <section id="features">
       <div class="wrap">
         <div class="sec-head reveal">
-          <h2>Built for teams. Free forever.</h2>
-          <p>Every collaboration, sync, and security feature is included without per-seat fees.</p>
+          <h2>Everything you need for daily SSH work</h2>
+          <p>Work offline on one machine in Standalone Mode, or connect to your own Gateway when your team shares infrastructure.</p>
         </div>
 
-        <div class="feature-grid">
-          <article class="surface-card reveal">
-            <div>
-              <h3>Live terminal sharing</h3>
-              <p>Share active SSH sessions in Team Vaults with View or Control access and 1-click Rejoin.</p>
-            </div>
-          </article>
-
-          <article class="surface-card reveal">
-            <div>
-              <h3>Native Rust SSH and SFTP</h3>
-              <p>Connect directly from your device with <code>russh</code>, split terminal panes, and a dual-pane SFTP file manager.</p>
-            </div>
-          </article>
-
-          <article class="surface-card reveal">
-            <div>
-              <h3>Real keygen and port forwarding</h3>
-              <p>Generate Ed25519 or RSA-4096 keys and open local (-L) or SOCKS5 (-D) SSH tunnels natively.</p>
-            </div>
-          </article>
-
-          <article class="surface-card reveal">
+        <div class="hairline-grid cols-3 reveal">
+          <article class="grid-cell">
             <div>
               <h3>Zero-knowledge vault sync</h3>
-              <p>Passwords, keys, snippets, and identities are encrypted on your device with AES-256-GCM before upload.</p>
+              <p>Hosts, passwords, private keys, snippets, and identities are encrypted on your device with AES-256-GCM before upload.</p>
             </div>
           </article>
 
-          <article class="surface-card reveal">
+          <article class="grid-cell">
             <div>
-              <h3>Automatic offline fallback</h3>
-              <p>Keep working when your Gateway is unreachable. Edits save locally and sync automatically once back online.</p>
+              <h3>Live terminal sharing</h3>
+              <p>See teammates online in shared Team Vaults, request View or Control access, and rejoin sessions in one click.</p>
             </div>
           </article>
 
-          <article class="surface-card reveal">
+          <article class="grid-cell">
             <div>
-              <h3>Standalone or self-hosted</h3>
-              <p>Use OpenTermius offline on one device or connect to your own Go + PostgreSQL Gateway.</p>
+              <h3>Native Rust SSH and SFTP</h3>
+              <p>Connect directly from your device with <code>russh</code>, split terminal panes, and manage files in a dual-pane explorer.</p>
+            </div>
+          </article>
+
+          <article class="grid-cell">
+            <div>
+              <h3>Keygen and port forwarding</h3>
+              <p>Generate Ed25519 or RSA-4096 keys, chain connections over jump hosts, and open local (-L) or SOCKS5 (-D) tunnels.</p>
+            </div>
+          </article>
+
+          <article class="grid-cell">
+            <div>
+              <h3>Offline-first local fallback</h3>
+              <p>Keep connecting and editing when your Gateway is unreachable. Changes save locally and sync automatically once back online.</p>
+            </div>
+          </article>
+
+          <article class="grid-cell">
+            <div>
+              <h3>Self-hosted admin console</h3>
+              <p>Invite teammates, manage Team Vault memberships, review audit logs, and track live devices from the Svelte web portal.</p>
             </div>
           </article>
         </div>
@@ -258,15 +432,26 @@
     </section>
 
     <section id="self-host">
-      <div class="wrap">
-        <div class="sec-head reveal">
-          <h2>Deploy your Gateway in one command</h2>
-          <p>Runs on Linux and macOS. Installs PostgreSQL, the Gateway API, and the Web Admin Console automatically.</p>
+      <div class="wrap split-section">
+        <div class="reveal">
+          <div class="sec-head">
+            <h2>Run your own Gateway in one command</h2>
+            <p>Install the Go API, PostgreSQL schema, and Web Admin Console on Linux or macOS without vendor lock-in.</p>
+          </div>
+          <ul class="plain-list">
+            <li>Supports Ubuntu, Debian, Fedora, RHEL, AlmaLinux, Rocky, Arch, Alpine, and macOS</li>
+            <li>Detects existing local PostgreSQL instances and busy ports interactively</li>
+            <li>Connects to external PostgreSQL databases such as Supabase with TLS</li>
+          </ul>
         </div>
 
-        <div class="surface-card reveal">
-          <div class="cmd-stack">
-            <div>
+        <div class="cmd-panel reveal">
+          <div class="seg-tabs" role="tablist" aria-label="Gateway installation methods">
+            <button type="button" class="seg-tab active" id="cmd-tab-0" data-cmd-tab="0" role="tab" aria-selected="true" aria-controls="cmd-pane-0">Standard install</button>
+            <button type="button" class="seg-tab" id="cmd-tab-1" data-cmd-tab="1" role="tab" aria-selected="false" aria-controls="cmd-pane-1">External PostgreSQL</button>
+          </div>
+          <div class="cmd-body">
+            <div class="cmd-pane active" id="cmd-pane-0" data-cmd-pane="0" role="tabpanel" aria-labelledby="cmd-tab-0">
               <p class="cmd-label">Run on your server or Mac:</p>
               <div class="cmd-box">
                 <code id="cmd-install">curl -fsSL https://raw.githubusercontent.com/Open-Foundation-Org/OpenTermius/main/scripts/install.sh | bash</code>
@@ -274,12 +459,17 @@
               </div>
             </div>
 
-            <div>
-              <p class="cmd-label">Or connect an external PostgreSQL database:</p>
+            <div class="cmd-pane" id="cmd-pane-1" data-cmd-pane="1" role="tabpanel" aria-labelledby="cmd-tab-1">
+              <p class="cmd-label">Pass an external PostgreSQL connection string:</p>
               <div class="cmd-box">
-                <code id="cmd-supabase">DATABASE_URL="postgres://user:pass@host:5432/postgres?sslmode=require" curl -fsSL https://raw.githubusercontent.com/Open-Foundation-Org/OpenTermius/main/scripts/install.sh | bash</code>
+                <code id="cmd-supabase">DATABASE_URL="postgres://user:pass@host:5432/opentermius?sslmode=require" curl -fsSL https://raw.githubusercontent.com/Open-Foundation-Org/OpenTermius/main/scripts/install.sh | bash</code>
                 <button type="button" class="ghost-btn" data-copy="cmd-supabase">Copy</button>
               </div>
+            </div>
+
+            <div class="cmd-facts">
+              <span>Default admin login: <code>admin@opentermius.local</code> / <code>OpenTermius2026!</code> (change after first sign-in)</span>
+              <span>Client Gateway URL: <code>https://your-domain/api/v1</code></span>
             </div>
           </div>
         </div>
@@ -289,43 +479,49 @@
     <section id="compare">
       <div class="wrap">
         <div class="sec-head reveal">
-          <h2>Everything unlocked. No per-seat tax.</h2>
+          <h2>No per-seat tax on collaboration</h2>
+          <p>Every security, SFTP, and team sharing capability is open source under the Apache-2.0 License.</p>
         </div>
 
-        <div class="table-card reveal">
+        <div class="table-frame reveal">
           <table class="matrix">
             <thead>
               <tr>
                 <th>Capability</th>
-                <th>OpenTermius v0.7.3 (Apache-2.0)</th>
-                <th>Commercial SSH Clients</th>
+                <th>OpenTermius (Apache-2.0)</th>
+                <th>Commercial SSH clients</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>Live Request Remote (View and Control) + Rejoin</td>
-                <td><span class="tag-free">Included (Blind WebSocket Relay)</span></td>
-                <td class="tag-paid">Enterprise or Team plan only</td>
+                <td>Windows Microsoft Store and standalone installer</td>
+                <td class="tag-free">Included (signed Store app plus .exe)</td>
+                <td class="tag-paid">Available</td>
               </tr>
               <tr>
-                <td>Self-Hosted Gateway Web Admin Console</td>
-                <td><span class="tag-free">Included (Full data ownership)</span></td>
+                <td>Live Request Remote (View and Control) plus Rejoin</td>
+                <td class="tag-free">Included (blind WebSocket relay)</td>
+                <td class="tag-paid">Team or Enterprise plan only</td>
+              </tr>
+              <tr>
+                <td>Self-hosted Gateway Web Admin Console</td>
+                <td class="tag-free">Included (full database ownership)</td>
                 <td class="tag-paid">Vendor cloud only</td>
               </tr>
               <tr>
-                <td>E2EE Personal and Team Vault Sync</td>
-                <td><span class="tag-free">Included (Unlimited teammates)</span></td>
-                <td class="tag-paid">Paid monthly per user</td>
+                <td>E2EE personal and team vault sync</td>
+                <td class="tag-free">Included (unlimited teammates)</td>
+                <td class="tag-paid">Paid monthly per seat</td>
               </tr>
               <tr>
-                <td>Native SFTP, Keygen, and Port Forwarding</td>
-                <td><span class="tag-free">Included</span></td>
+                <td>Native SFTP, Ed25519 keygen, and port forwarding</td>
+                <td class="tag-free">Included</td>
                 <td class="tag-paid">Pro tier required</td>
               </tr>
               <tr>
-                <td>Android Background Keep-Alive and Focus Mode</td>
-                <td><span class="tag-free">Included</span></td>
-                <td class="tag-paid">Varies</td>
+                <td>Android foreground keep-alive and Focus Mode</td>
+                <td class="tag-free">Included</td>
+                <td class="tag-paid">Varies by plan</td>
               </tr>
             </tbody>
           </table>
@@ -333,81 +529,45 @@
       </div>
     </section>
 
-    <section id="download">
+    <section id="docs">
       <div class="wrap">
         <div class="sec-head reveal">
-          <h2>Download OpenTermius v0.7.3</h2>
-          <p>Lightweight native installers built with Tauri v2 and Rust.</p>
+          <h2>Explore the source and documentation</h2>
+          <p>Read our architecture notes, API specification, schema migrations, and threat model directly in the repository.</p>
         </div>
 
-        <div class="download-grid">
-          <div class="surface-card reveal">
+        <div class="hairline-grid cols-4 reveal">
+          <a class="doc-cell" href="https://github.com/Open-Foundation-Org/OpenTermius/blob/main/docs/architecture.md" target="_blank" rel="noopener">
             <div>
-              <h3>macOS (.dmg)</h3>
-              <p>Apple Silicon (aarch64) with native <code>russh</code> engine, split panes, SFTP, and Team Relay.</p>
+              <h3>Architecture guide</h3>
+              <p>Hexagonal Go backend layers, Tauri IPC, and platform UI rules.</p>
             </div>
-            <a
-              class="btn-card"
-              id="dl-mac"
-              href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/OpenTermius_0.7.3_macOS_aarch64.dmg"
-            >
-              <span>Download macOS .DMG</span>
-              <span class="mono" aria-hidden="true">↓</span>
-            </a>
-          </div>
+            <span class="doc-arrow">Read architecture.md ↗</span>
+          </a>
 
-          <div class="surface-card reveal">
+          <a class="doc-cell" href="https://github.com/Open-Foundation-Org/OpenTermius/blob/main/docs/api.md" target="_blank" rel="noopener">
             <div>
-              <h3>Windows (.exe)</h3>
-              <p>x64 NSIS installer with WebView2, native <code>russh</code> engine, SFTP, and Team Relay.</p>
+              <h3>API reference</h3>
+              <p>REST endpoints, WebSocket presence events, and binary relay protocol.</p>
             </div>
-            <a
-              class="btn-card"
-              id="dl-win"
-              href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/OpenTermius_0.7.3_windows_x64-setup.exe"
-            >
-              <span>Download Windows .EXE</span>
-              <span class="mono" aria-hidden="true">↓</span>
-            </a>
-          </div>
+            <span class="doc-arrow">Read api.md ↗</span>
+          </a>
 
-          <div class="surface-card reveal">
+          <a class="doc-cell" href="https://github.com/Open-Foundation-Org/OpenTermius/blob/main/docs/database.md" target="_blank" rel="noopener">
             <div>
-              <h3>Android (.apk)</h3>
-              <p>Universal APK with Foreground Keep-Alive Service, Focus Mode, and 2x7 extra keys.</p>
+              <h3>Database schema</h3>
+              <p>PostgreSQL tables, indexes, and versioned SQL migrations.</p>
             </div>
-            <a
-              class="btn-card"
-              id="dl-android"
-              href="https://github.com/Open-Foundation-Org/OpenTermius/releases/download/v0.7.3/OpenTermius_0.7.3_android_universal.apk"
-            >
-              <span>Download Android .APK</span>
-              <span class="mono" aria-hidden="true">↓</span>
-            </a>
-          </div>
-        </div>
+            <span class="doc-arrow">Read database.md ↗</span>
+          </a>
 
-        <div class="notes-grid">
-          <div class="surface-card reveal">
+          <a class="doc-cell" href="https://github.com/Open-Foundation-Org/OpenTermius/blob/main/docs/security.md" target="_blank" rel="noopener">
             <div>
-              <h3>macOS Gatekeeper note</h3>
-              <p>If macOS says <code>OpenTermius is damaged</code> on an un-notarized build, move <code>OpenTermius.app</code> to Applications and run once:</p>
-              <div class="cmd-box">
-                <code id="cmd-xattr">xattr -cr /Applications/OpenTermius.app</code>
-                <button type="button" class="ghost-btn" data-copy="cmd-xattr">Copy</button>
-              </div>
+              <h3>Security model</h3>
+              <p>Trust boundaries, PBKDF2 key derivation, and AES-256-GCM vaults.</p>
             </div>
-          </div>
-
-          <div class="surface-card reveal">
-            <div>
-              <h3>Windows SmartScreen and privacy</h3>
-              <p>If SmartScreen prompts on first install, choose <strong>More info</strong> then <strong>Run anyway</strong>.</p>
-              <p class="meta-note" style="margin-top: 10px;">
-                OpenTermius is open-source (<a class="inline-link" href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">Apache-2.0</a>) with zero telemetry. Read the <a class="inline-link" href="privacy.html">Privacy Policy</a>.
-              </p>
-            </div>
-          </div>
+            <span class="doc-arrow">Read security.md ↗</span>
+          </a>
         </div>
       </div>
     </section>
@@ -417,10 +577,11 @@
     <div class="wrap foot-row">
       <span>© 2026 OpenTermius Contributors · Apache-2.0 License</span>
       <div class="foot-links">
-        <a href="https://github.com/Open-Foundation-Org/OpenTermius">GitHub</a>
-        <a href="https://github.com/Open-Foundation-Org/OpenTermius/releases">Releases</a>
-        <a href="https://github.com/Open-Foundation-Org/OpenTermius/issues">Issues</a>
-        <a href="privacy.html">Privacy</a>
+        <a href="https://apps.microsoft.com/store/detail/9NWD5QF1C876?cid=DevShareMCLPCS" target="_blank" rel="noopener">Microsoft Store</a>
+        <a href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Open-Foundation-Org/OpenTermius/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/Open-Foundation-Org/OpenTermius/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="privacy.html">Privacy policy</a>
       </div>
     </div>
   </footer>

@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Privacy Policy — OpenTermius</title>
+  <title>Privacy policy | OpenTermius</title>
+  <meta name="description" content="Privacy policy for OpenTermius. Zero telemetry, offline-first local storage, and client-side AES-256-GCM encryption." />
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,6 +23,9 @@
         <a href="index.html#download">Download</a>
       </nav>
       <a class="nav-gh" href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+        </svg>
         <span>GitHub</span>
       </a>
     </div>
@@ -29,60 +33,60 @@
 
   <main class="wrap">
     <article class="prose-card">
-      <h1>Privacy Policy for OpenTermius</h1>
-      <p class="meta-note" style="margin-bottom: 20px;">
-        Effective Date: 18 November 2026 · App ID: <code>com.opentermius.client</code> · Developer: Wisnu Withanto
+      <h1>Privacy policy for OpenTermius</h1>
+      <p class="prose-meta">
+        Effective date: 18 November 2026 · App ID: <code>com.opentermius.client</code> · Developer: Wisnu Withanto
       </p>
 
       <p>
-        OpenTermius is an open-source, self-hostable SSH and SFTP client for Android, Windows, macOS, and Linux under the Apache-2.0 License. This policy explains what data the app handles and where it goes.
+        OpenTermius is an open-source, self-hostable SSH and SFTP client for Windows, macOS, Android, and Linux under the Apache-2.0 License. This policy explains what data the app handles and where it goes.
       </p>
 
-      <h2>1. Zero telemetry</h2>
+      <h2>Zero telemetry</h2>
       <p>
-        OpenTermius never transfers information to external servers unless you explicitly initiate a connection. The app contains no ads, no analytics SDKs, and no crash trackers.
+        OpenTermius never transfers information to external servers unless you start a connection. The app contains no ads, no analytics SDKs, and no crash trackers.
       </p>
 
-      <h2>2. Data we process and storage</h2>
+      <h2>Data we process and storage</h2>
       <ul>
         <li>
-          <strong>Standalone mode (offline):</strong> You can use OpenTermius without an account. Hosts, passwords, private keys, snippets, and tunnel configs are encrypted on your device with WebCrypto (<code>PBKDF2-HMAC-SHA256</code> and <code>AES-256-GCM</code>) and stay on your device.
+          Standalone mode (offline): You can use OpenTermius without an account. Hosts, passwords, private keys, snippets, and tunnel configs are encrypted on your device with WebCrypto (<code>PBKDF2-HMAC-SHA256</code> and <code>AES-256-GCM</code>) and stay on your device.
         </li>
         <li>
-          <strong>Self-hosted Gateway mode (optional):</strong> When you sign in to your own Gateway URL, the app sends your email, display name, and client-encrypted vault data (<code>AES-256-GCM</code>) to that server only. The server never receives your plaintext credentials.
+          Self-hosted Gateway mode (optional): When you sign in to your own Gateway URL, the app sends your email, display name, and client-encrypted vault data (<code>AES-256-GCM</code>) to that server only. The server never receives your plaintext credentials.
         </li>
         <li>
-          <strong>Direct SSH and SFTP connections:</strong> OpenTermius connects directly from your device to the SSH host IP and port you enter.
+          Direct SSH and SFTP connections: OpenTermius connects directly from your device to the SSH host IP and port you enter.
         </li>
       </ul>
 
-      <h2>3. Android permissions</h2>
+      <h2>Android permissions</h2>
       <ul>
-        <li><code>android.permission.INTERNET</code>: Used for SSH/SFTP connections and optional sync with your Gateway.</li>
+        <li><code>android.permission.INTERNET</code>: Used for SSH and SFTP connections and optional sync with your Gateway.</li>
         <li><code>android.permission.FOREGROUND_SERVICE</code> and <code>FOREGROUND_SERVICE_DATA_SYNC</code>: Keeps active SSH sessions open when you lock the screen or switch apps.</li>
         <li><code>android.permission.WAKE_LOCK</code>: Held only while a terminal tab is open and released immediately when all tabs close.</li>
         <li><code>android.permission.POST_NOTIFICATIONS</code>: Shows the ongoing status notification while background SSH sessions are active.</li>
       </ul>
 
-      <h2>4. Third-party sharing</h2>
+      <h2>Third-party sharing</h2>
       <p>
         We do not sell, rent, or share any user or device data with third parties. All network connections go only to your own SSH servers or your self-hosted Gateway.
       </p>
 
-      <h2>5. Data retention and deletion</h2>
+      <h2>Data retention and deletion</h2>
       <ul>
-        <li><strong>Local data:</strong> Delete items inside the app anytime, or clear app storage in your OS settings.</li>
-        <li><strong>Gateway data:</strong> You or your Gateway administrator control the PostgreSQL database and can permanently delete your account and vaults anytime.</li>
+        <li>Local data: Delete items inside the app anytime, or clear app storage in your OS settings.</li>
+        <li>Gateway data: You or your Gateway administrator control the PostgreSQL database and can permanently delete your account and vaults anytime.</li>
       </ul>
 
-      <h2>6. Children</h2>
+      <h2>Children</h2>
       <p>
         OpenTermius is a developer and system administration tool not intended for children under 13. We do not knowingly collect data from children.
       </p>
 
-      <h2>7. Contact and source verification</h2>
+      <h2>Contact and source verification</h2>
       <p>
-        You can audit the full source code on <a class="inline-link" href="https://github.com/Open-Foundation-Org/OpenTermius">GitHub</a> or open a question in <a class="inline-link" href="https://github.com/Open-Foundation-Org/OpenTermius/issues">GitHub Issues</a>.
+        You can audit the full source code on <a class="inline-link" href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">GitHub</a> or open a question in <a class="inline-link" href="https://github.com/Open-Foundation-Org/OpenTermius/issues" target="_blank" rel="noopener">GitHub Issues</a>.
       </p>
     </article>
   </main>
@@ -92,8 +96,9 @@
       <span>© 2026 OpenTermius Contributors · Apache-2.0 License</span>
       <div class="foot-links">
         <a href="index.html">Home</a>
-        <a href="https://github.com/Open-Foundation-Org/OpenTermius">GitHub</a>
-        <a href="https://github.com/Open-Foundation-Org/OpenTermius/releases">Releases</a>
+        <a href="https://apps.microsoft.com/store/detail/9NWD5QF1C876?cid=DevShareMCLPCS" target="_blank" rel="noopener">Microsoft Store</a>
+        <a href="https://github.com/Open-Foundation-Org/OpenTermius" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Open-Foundation-Org/OpenTermius/releases" target="_blank" rel="noopener">Releases</a>
       </div>
     </div>
   </footer>
