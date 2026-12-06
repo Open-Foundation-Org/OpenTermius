@@ -46,7 +46,7 @@
         heroLabel.textContent = 'Get OpenTermius on Microsoft Store';
         if (heroAltLink) {
           heroAltLink.href = '#download';
-          heroAltLink.textContent = 'Prefer a standalone .exe or other OS?';
+          heroAltLink.textContent = 'Standalone .exe and other OS';
         }
       } else if (platform === 'mac') {
         heroBtn.href = assets.mac;
@@ -108,10 +108,10 @@
   const showcaseEl = document.getElementById('showcase');
 
   const statusLabels = [
-    'Team live SSH: approve View or Control requests while keeping keys local',
-    'Dual-pane SFTP: browse local and remote folders across pooled russh channels',
-    'Vaults and tunnels: client-sealed AES-256-GCM storage with local and SOCKS5 forwards',
-    'Android app: foreground keep-alive, Focus Mode, and 2x7 extra keys'
+    'Live SSH over blind WebSocket relay',
+    'Pooled local and remote SFTP browser',
+    'Client-sealed AES-256-GCM vaults and tunnels',
+    'Foreground keep-alive and 2x7 extra keys'
   ];
 
   let activeIdx = 0;
