@@ -42,7 +42,12 @@ export interface VaultItem {
   updated_at: string;
 }
 
+export type ConnectionType = 'ssh' | 'serial';
+export type SerialParity = 'none' | 'odd' | 'even';
+export type SerialFlowControl = 'none' | 'software' | 'hardware';
+
 export interface HostConfig {
+  connectionType?: ConnectionType;
   address: string;
   port: number;
   username: string;
@@ -50,6 +55,12 @@ export interface HostConfig {
   key_id?: string;
   startup_snippet_id?: string;
   use_mosh?: boolean;
+  serialPort?: string;
+  baudRate?: number;
+  dataBits?: 5 | 6 | 7 | 8;
+  parity?: SerialParity;
+  stopBits?: 1 | 2;
+  flowControl?: SerialFlowControl;
 }
 
 export interface SnippetConfig {

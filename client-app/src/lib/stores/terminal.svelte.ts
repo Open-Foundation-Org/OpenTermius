@@ -1,6 +1,9 @@
 // Svelte 5 Terminal State Management with Runes
 
+import type { ConnectionType, SerialFlowControl, SerialParity } from '../types';
+
 export interface TerminalHostConfig {
+  connectionType?: ConnectionType;
   address: string;
   port: number;
   username: string;
@@ -8,6 +11,12 @@ export interface TerminalHostConfig {
   password?: string;
   privateKey?: string;
   passphrase?: string;
+  serialPort?: string;
+  baudRate?: number;
+  dataBits?: 5 | 6 | 7 | 8;
+  parity?: SerialParity;
+  stopBits?: 1 | 2;
+  flowControl?: SerialFlowControl;
 }
 
 export interface RemoteViewerConfig {

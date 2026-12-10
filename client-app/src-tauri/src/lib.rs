@@ -1,12 +1,17 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use russh::keys::{decode_secret_key, ssh_key, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{client, ChannelMsg, ChannelWriteHalf, Disconnect};
+use russh::{cipher, client, kex, mac, ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -27,6 +32,7 @@ fn extract_host_key_info(pk: &PublicKeyOrCertificate) -> (String, String) {
                 ssh_key::Algorithm::Ed25519 => "ED25519".to_string(),
                 ssh_key::Algorithm::Rsa { .. } => "RSA".to_string(),
                 ssh_key::Algorithm::Ecdsa { .. } => "ECDSA".to_string(),
+                ssh_key::Algorithm::Dsa => "DSA".to_string(),
                 other => other.as_str().to_uppercase(),
             };
             let fp = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
@@ -221,6 +227,12 @@ enum SessionHandle {
         write_half: Arc<tokio::sync::Mutex<ChannelWriteHalf<client::Msg>>>,
         session: Arc<tokio::sync::Mutex<client::Handle<SshClientHandler>>>,
     },
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    SerialPort {
+        writer: Arc<Mutex<Box<dyn serialport::SerialPort>>>,
+        stop: Arc<AtomicBool>,
+        reader_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    },
 }
 
 #[derive(Default)]
@@ -231,42 +243,301 @@ pub struct TerminalState {
 #[derive(Deserialize)]
 pub struct TerminalOpenConfig {
     pub session_id: String,
+    pub connection_type: Option<String>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub username: Option<String>,
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub passphrase: Option<String>,
+    pub serial_port: Option<String>,
+    pub baud_rate: Option<u32>,
+    pub data_bits: Option<u8>,
+    pub parity: Option<String>,
+    pub stop_bits: Option<u8>,
+    pub flow_control: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
 }
 
-async fn establish_ssh_session(
-    host: &str,
-    port: u16,
-    username: &str,
-    password: Option<&str>,
-    private_key: Option<&str>,
-    passphrase: Option<&str>,
-) -> Result<client::Handle<SshClientHandler>, String> {
-    let (clean_host, actual_port) = normalize_host_port(host, port);
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 8,
-        ..Default::default()
-    });
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialPortInfo {
+    pub port_name: String,
+    pub description: String,
+    pub port_type: String,
+}
 
-    let addr = (clean_host.as_str(), actual_port);
-    let mut last_err = String::new();
-    let mut connected_session: Option<client::Handle<SshClientHandler>> = None;
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedParity {
+    None,
+    Odd,
+    Even,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedFlowControl {
+    None,
+    Software,
+    Hardware,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedSerialParams {
+    baud_rate: u32,
+    data_bits: u8,
+    parity: ParsedParity,
+    stop_bits: u8,
+    flow_control: ParsedFlowControl,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn parse_serial_params(
+    baud_rate: Option<u32>,
+    data_bits: Option<u8>,
+    parity: Option<&str>,
+    stop_bits: Option<u8>,
+    flow_control: Option<&str>,
+) -> Result<ValidatedSerialParams, String> {
+    let baud = baud_rate.unwrap_or(9600);
+    if baud == 0 {
+        return Err("Baud rate must be greater than 0".to_string());
+    }
+    let db = data_bits.unwrap_or(8);
+    if !matches!(db, 5 | 6 | 7 | 8) {
+        return Err(format!("Unsupported serial data bits: {} (expected 5, 6, 7, or 8)", db));
+    }
+    let par = match parity.unwrap_or("none").trim().to_ascii_lowercase().as_str() {
+        "" | "none" => ParsedParity::None,
+        "odd" => ParsedParity::Odd,
+        "even" => ParsedParity::Even,
+        other => return Err(format!("Unsupported serial parity: {}", other)),
+    };
+    let sb = stop_bits.unwrap_or(1);
+    if !matches!(sb, 1 | 2) {
+        return Err(format!("Unsupported serial stop bits: {} (expected 1 or 2)", sb));
+    }
+    let fc = match flow_control.unwrap_or("none").trim().to_ascii_lowercase().as_str() {
+        "" | "none" => ParsedFlowControl::None,
+        "software" | "xon/xoff" | "xonxoff" => ParsedFlowControl::Software,
+        "hardware" | "rts/cts" | "rtscts" => ParsedFlowControl::Hardware,
+        other => return Err(format!("Unsupported serial flow control: {}", other)),
+    };
+
+    Ok(ValidatedSerialParams {
+        baud_rate: baud,
+        data_bits: db,
+        parity: par,
+        stop_bits: sb,
+        flow_control: fc,
+    })
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn normalize_serial_port_list(ports: Vec<SerialPortInfo>, filter_macos_tty: bool) -> Vec<SerialPortInfo> {
+    let mut result = if filter_macos_tty {
+        let cu_names: HashSet<String> = ports
+            .iter()
+            .filter_map(|p| p.port_name.strip_prefix("/dev/cu.").map(str::to_string))
+            .collect();
+        ports
+            .into_iter()
+            .filter(|p| {
+                if let Some(tty_suffix) = p.port_name.strip_prefix("/dev/tty.") {
+                    !cu_names.contains(tty_suffix)
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        ports
+    };
+
+    result.sort_by(|a, b| {
+        (a.port_type != "usb")
+            .cmp(&(b.port_type != "usb"))
+            .then_with(|| a.port_name.to_lowercase().cmp(&b.port_name.to_lowercase()))
+    });
+    result
+}
+
+#[tauri::command]
+async fn serial_list_ports() -> Result<Vec<SerialPortInfo>, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Ok(Vec::new())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tokio::task::spawn_blocking(|| {
+            let ports = serialport::available_ports()
+                .map_err(|e| format!("Failed to enumerate serial ports: {}", e))?;
+
+            let mapped = ports
+                .into_iter()
+                .map(|p| {
+                    let (port_type, description) = match p.port_type {
+                        serialport::SerialPortType::UsbPort(usb) => {
+                            let mut parts = Vec::new();
+                            if let Some(prod) = usb.product.filter(|s| !s.trim().is_empty()) {
+                                parts.push(prod.trim().to_string());
+                            }
+                            if let Some(mfg) = usb.manufacturer.filter(|s| !s.trim().is_empty()) {
+                                if !parts.iter().any(|existing| existing.eq_ignore_ascii_case(mfg.trim())) {
+                                    parts.push(mfg.trim().to_string());
+                                }
+                            }
+                            parts.push(format!("{:04x}:{:04x}", usb.vid, usb.pid));
+                            ("usb".to_string(), parts.join(" · "))
+                        }
+                        serialport::SerialPortType::BluetoothPort => {
+                            ("bluetooth".to_string(), "Bluetooth Serial".to_string())
+                        }
+                        serialport::SerialPortType::PciPort => {
+                            ("pci".to_string(), "PCI Serial".to_string())
+                        }
+                        serialport::SerialPortType::Unknown => {
+                            ("unknown".to_string(), "Serial Port".to_string())
+                        }
+                    };
+                    SerialPortInfo {
+                        port_name: p.port_name,
+                        description,
+                        port_type,
+                    }
+                })
+                .collect();
+
+            Ok(normalize_serial_port_list(mapped, cfg!(target_os = "macos")))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+fn legacy_ssh_preferred() -> Preferred {
+    Preferred {
+        kex: Cow::Borrowed(&[
+            kex::MLKEM768X25519_SHA256,
+            kex::CURVE25519,
+            kex::CURVE25519_PRE_RFC_8731,
+            kex::ECDH_SHA2_NISTP256,
+            kex::ECDH_SHA2_NISTP384,
+            kex::ECDH_SHA2_NISTP521,
+            kex::DH_GEX_SHA256,
+            kex::DH_G18_SHA512,
+            kex::DH_G17_SHA512,
+            kex::DH_G16_SHA512,
+            kex::DH_G15_SHA512,
+            kex::DH_G14_SHA256,
+            kex::DH_G14_SHA1,
+            kex::DH_GEX_SHA1,
+            kex::DH_G1_SHA1,
+            kex::EXTENSION_SUPPORT_AS_CLIENT,
+        ]),
+        host_key_certificates: Cow::Borrowed(&[]),
+        key: Cow::Borrowed(&[
+            ssh_key::Algorithm::Ed25519,
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256,
+            },
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP384,
+            },
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP521,
+            },
+            ssh_key::Algorithm::Rsa {
+                hash: Some(ssh_key::HashAlg::Sha512),
+            },
+            ssh_key::Algorithm::Rsa {
+                hash: Some(ssh_key::HashAlg::Sha256),
+            },
+            ssh_key::Algorithm::Rsa { hash: None },
+            ssh_key::Algorithm::Dsa,
+        ]),
+        cipher: Cow::Borrowed(&[
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+            cipher::AES_256_CTR,
+            cipher::AES_192_CTR,
+            cipher::AES_128_CTR,
+            cipher::AES_256_CBC,
+            cipher::AES_192_CBC,
+            cipher::AES_128_CBC,
+            cipher::TRIPLE_DES_CBC,
+        ]),
+        mac: Cow::Borrowed(&[
+            mac::HMAC_SHA512_ETM,
+            mac::HMAC_SHA256_ETM,
+            mac::HMAC_SHA512,
+            mac::HMAC_SHA256,
+            mac::HMAC_SHA1_ETM,
+            mac::HMAC_SHA1,
+        ]),
+        compression: Preferred::DEFAULT.compression,
+    }
+}
+
+fn build_ssh_client_config(legacy: bool) -> Arc<client::Config> {
+    if legacy {
+        Arc::new(client::Config {
+            inactivity_timeout: None,
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 8,
+            preferred: legacy_ssh_preferred(),
+            gex: client::GexParams::new(2048, 2048, 8192).unwrap_or_default(),
+            ..Default::default()
+        })
+    } else {
+        Arc::new(client::Config {
+            inactivity_timeout: None,
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 8,
+            ..Default::default()
+        })
+    }
+}
+
+fn should_retry_with_legacy(err: &russh::Error) -> bool {
+    matches!(
+        err,
+        russh::Error::NoCommonAlgo { .. }
+            | russh::Error::Kex
+            | russh::Error::KexInit
+            | russh::Error::Disconnect
+            | russh::Error::HUP
+            | russh::Error::Inconsistent
+    )
+}
+
+enum ConnectAttemptError {
+    HostKey(String),
+    RetryableHandshake(String),
+    Fatal(String),
+}
+
+async fn connect_ssh_once<H, F>(
+    clean_host: &str,
+    actual_port: u16,
+    config: Arc<client::Config>,
+    mut make_handler: F,
+) -> Result<client::Handle<H>, ConnectAttemptError>
+where
+    H: client::Handler<Error = russh::Error> + 'static,
+    F: FnMut(&Arc<Mutex<Option<(String, String, String)>>>) -> H,
+{
+    let addr = (clean_host, actual_port);
 
     for attempt in 0..3 {
         let key_status = Arc::new(Mutex::new(None));
-        let handler = SshClientHandler {
-            host_port: format!("{}:{}", clean_host, actual_port),
-            key_status: key_status.clone(),
-        };
+        let handler = make_handler(&key_status);
         let res = tokio::time::timeout(
             Duration::from_secs(15),
             client::connect(config.clone(), addr, handler),
@@ -274,15 +545,20 @@ async fn establish_ssh_session(
         .await;
 
         match res {
-            Ok(Ok(s)) => {
-                connected_session = Some(s);
-                break;
-            }
+            Ok(Ok(s)) => return Ok(s),
             Ok(Err(e)) => {
                 if let Ok(guard) = key_status.lock() {
                     if let Some((kind, algo, fp)) = guard.as_ref() {
-                        return Err(format!("{}|{}|{}|{}|{}", kind, clean_host, actual_port, algo, fp));
+                        return Err(ConnectAttemptError::HostKey(format!(
+                            "{}|{}|{}|{}|{}",
+                            kind, clean_host, actual_port, algo, fp
+                        )));
                     }
+                }
+                if matches!(e, russh::Error::Version) {
+                    return Err(ConnectAttemptError::Fatal(
+                        "SSHv1 is not supported by OpenTermius. Enable SSH-2.0 on the target device (e.g. 'ip ssh version 2' on Cisco IOS).".to_string(),
+                    ));
                 }
                 let err_str = e.to_string();
                 let is_route_or_arp = err_str.contains("os error 65")
@@ -294,23 +570,95 @@ async fn establish_ssh_session(
                 }
                 #[cfg(target_os = "macos")]
                 if is_route_or_arp {
-                    last_err = format!(
+                    return Err(ConnectAttemptError::Fatal(format!(
                         "SSH connection failed to {}:{}: {} (On macOS: check System Settings → Privacy & Security → Local Network → toggle OpenTermius OFF then ON)",
                         clean_host, actual_port, err_str
-                    );
-                    break;
+                    )));
                 }
-                last_err = format!("SSH connection failed to {}:{}: {}", clean_host, actual_port, err_str);
-                break;
+                let msg = format!(
+                    "SSH connection failed to {}:{}: {}",
+                    clean_host, actual_port, err_str
+                );
+                if should_retry_with_legacy(&e) {
+                    return Err(ConnectAttemptError::RetryableHandshake(msg));
+                }
+                return Err(ConnectAttemptError::Fatal(msg));
             }
             Err(_) => {
-                last_err = format!("Connection timed out to {}:{}", clean_host, actual_port);
-                break;
+                return Err(ConnectAttemptError::Fatal(format!(
+                    "Connection timed out to {}:{}",
+                    clean_host, actual_port
+                )));
             }
         }
     }
 
-    let mut session = connected_session.ok_or(last_err)?;
+    Err(ConnectAttemptError::Fatal(format!(
+        "SSH connection failed to {}:{}",
+        clean_host, actual_port
+    )))
+}
+
+async fn connect_ssh_with_fallback<H, F>(
+    clean_host: &str,
+    actual_port: u16,
+    mut make_handler: F,
+) -> Result<(client::Handle<H>, bool), String>
+where
+    H: client::Handler<Error = russh::Error> + 'static,
+    F: FnMut(&Arc<Mutex<Option<(String, String, String)>>>) -> H,
+{
+    match connect_ssh_once(
+        clean_host,
+        actual_port,
+        build_ssh_client_config(false),
+        &mut make_handler,
+    )
+    .await
+    {
+        Ok(session) => Ok((session, false)),
+        Err(ConnectAttemptError::HostKey(msg)) | Err(ConnectAttemptError::Fatal(msg)) => Err(msg),
+        Err(ConnectAttemptError::RetryableHandshake(modern_err)) => {
+            log::warn!(
+                "Modern SSH handshake failed for {}:{} ({}); retrying with SSH-2.0 Legacy algorithms",
+                clean_host,
+                actual_port,
+                modern_err
+            );
+            connect_ssh_once(
+                clean_host,
+                actual_port,
+                build_ssh_client_config(true),
+                &mut make_handler,
+            )
+            .await
+            .map(|session| (session, true))
+            .map_err(|err| match err {
+                ConnectAttemptError::HostKey(msg)
+                | ConnectAttemptError::RetryableHandshake(msg)
+                | ConnectAttemptError::Fatal(msg) => msg,
+            })
+        }
+    }
+}
+
+async fn establish_ssh_session(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: Option<&str>,
+    private_key: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<(client::Handle<SshClientHandler>, bool), String> {
+    let (clean_host, actual_port) = normalize_host_port(host, port);
+    let host_port = format!("{}:{}", clean_host, actual_port);
+
+    let (mut session, used_legacy) =
+        connect_ssh_with_fallback(&clean_host, actual_port, |key_status| SshClientHandler {
+            host_port: host_port.clone(),
+            key_status: key_status.clone(),
+        })
+        .await?;
 
     let user = if username.trim().is_empty() {
         "root"
@@ -372,7 +720,7 @@ async fn establish_ssh_session(
         }
     }
 
-    Ok(session)
+    Ok((session, used_legacy))
 }
 
 #[cfg(target_os = "macos")]
@@ -487,6 +835,142 @@ async fn terminal_open(
     state: State<'_, TerminalState>,
     config: TerminalOpenConfig,
 ) -> Result<(), String> {
+    let is_serial = config.connection_type.as_deref() == Some("serial")
+        || config
+            .serial_port
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+    if is_serial {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            return Err("Serial console is supported on desktop (macOS, Windows, Linux).".to_string());
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let port_name = config
+                .serial_port
+                .as_deref()
+                .or(config.host.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if port_name.is_empty() {
+                return Err("Serial port path is required (e.g. /dev/cu.usbserial-0001 or COM3)".to_string());
+            }
+
+            let params = parse_serial_params(
+                config.baud_rate,
+                config.data_bits,
+                config.parity.as_deref(),
+                config.stop_bits,
+                config.flow_control.as_deref(),
+            )?;
+
+            let data_bits = match params.data_bits {
+                5 => serialport::DataBits::Five,
+                6 => serialport::DataBits::Six,
+                7 => serialport::DataBits::Seven,
+                _ => serialport::DataBits::Eight,
+            };
+            let (parity, parity_char) = match params.parity {
+                ParsedParity::None => (serialport::Parity::None, 'N'),
+                ParsedParity::Odd => (serialport::Parity::Odd, 'O'),
+                ParsedParity::Even => (serialport::Parity::Even, 'E'),
+            };
+            let stop_bits = match params.stop_bits {
+                2 => serialport::StopBits::Two,
+                _ => serialport::StopBits::One,
+            };
+            let flow_control = match params.flow_control {
+                ParsedFlowControl::None => serialport::FlowControl::None,
+                ParsedFlowControl::Software => serialport::FlowControl::Software,
+                ParsedFlowControl::Hardware => serialport::FlowControl::Hardware,
+            };
+
+            let open_port_name = port_name.clone();
+            let baud = params.baud_rate;
+            let port = tokio::task::spawn_blocking(move || {
+                serialport::new(&open_port_name, baud)
+                    .data_bits(data_bits)
+                    .parity(parity)
+                    .stop_bits(stop_bits)
+                    .flow_control(flow_control)
+                    .timeout(Duration::from_millis(100))
+                    .open()
+                    .map_err(|e| format!("Failed to open serial port '{}': {}", open_port_name, e))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            let mut reader = port
+                .try_clone()
+                .map_err(|e| format!("Failed to clone serial port handle '{}': {}", port_name, e))?;
+            let writer = Arc::new(Mutex::new(port));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_clone = stop.clone();
+            let session_id_clone = config.session_id.clone();
+            let app_clone = app.clone();
+            let sessions_arc = state.sessions.clone();
+
+            let join_handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut utf8_pending = Vec::new();
+                let event_name = format!("terminal-data:{}", session_id_clone);
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = drain_utf8_chunk(&mut utf8_pending, &buf[..n]);
+                            if !chunk.is_empty() && app_clone.emit(&event_name, chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if !stop_clone.load(Ordering::Relaxed) {
+                    tauri::async_runtime::block_on(async {
+                        sessions_arc.lock().await.remove(&session_id_clone);
+                    });
+                    let exit_event = format!("terminal-exit:{}", session_id_clone);
+                    let _ = app_clone.emit(&exit_event, ());
+                }
+            });
+
+            {
+                let mut sessions = state.sessions.lock().await;
+                sessions.insert(
+                    config.session_id.clone(),
+                    SessionHandle::SerialPort {
+                        writer,
+                        stop,
+                        reader_thread: Arc::new(Mutex::new(Some(join_handle))),
+                    },
+                );
+            }
+
+            let _ = app.emit(
+                &format!("terminal-data:{}", config.session_id),
+                format!(
+                    "\x1b[1;32m● Serial port {} opened ({} {}{}{}). Press Enter if no prompt appears.\x1b[0m\r\n",
+                    port_name, params.baud_rate, params.data_bits, parity_char, params.stop_bits
+                ),
+            );
+            return Ok(());
+        }
+    }
+
     let rows = config.rows.unwrap_or(24).max(1);
     let cols = config.cols.unwrap_or(80).max(1);
     let host_target = config.host.as_deref().unwrap_or("").trim().to_string();
@@ -504,21 +988,34 @@ async fn terminal_open(
         )
         .await
         {
-            Ok(session) => {
+            Ok((session, used_legacy)) => {
                 let channel = session
                     .channel_open_session()
                     .await
                     .map_err(|e| format!("Failed to open SSH channel: {}", e))?;
 
-                channel
+                if let Err(e) = channel
                     .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
                     .await
-                    .map_err(|e| format!("Failed to request PTY: {}", e))?;
+                {
+                    log::warn!("PTY request with xterm-256color failed ({}), retrying with xterm", e);
+                    channel
+                        .request_pty(true, "xterm", cols as u32, rows as u32, 0, 0, &[])
+                        .await
+                        .map_err(|e2| format!("Failed to request PTY: {}", e2))?;
+                }
 
                 channel
                     .request_shell(true)
                     .await
                     .map_err(|e| format!("Failed to start remote shell: {}", e))?;
+
+                if used_legacy {
+                    let _ = app.emit(
+                        &format!("terminal-data:{}", config.session_id),
+                        "\x1b[1;33m⚠ Connected via SSH-2.0 Legacy mode (SHA-1 / CBC / 3DES / DSA).\x1b[0m\r\n",
+                    );
+                }
 
                 let (mut read_half, write_half) = channel.split();
                 let session_id_clone = config.session_id.clone();
@@ -667,29 +1164,50 @@ async fn terminal_write(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
+    enum WriteTarget {
+        LocalPty(Arc<Mutex<Box<dyn Write + Send>>>),
+        RemoteSsh(Arc<tokio::sync::Mutex<ChannelWriteHalf<client::Msg>>>),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Serial(Arc<Mutex<Box<dyn serialport::SerialPort>>>),
+    }
+
     let target = {
         let sessions = state.sessions.lock().await;
         match sessions.get(&session_id) {
-            Some(SessionHandle::LocalPty { writer, .. }) => Ok((Some(writer.clone()), None)),
-            Some(SessionHandle::RemoteSsh { write_half, .. }) => Ok((None, Some(write_half.clone()))),
+            Some(SessionHandle::LocalPty { writer, .. }) => Ok(WriteTarget::LocalPty(writer.clone())),
+            Some(SessionHandle::RemoteSsh { write_half, .. }) => {
+                Ok(WriteTarget::RemoteSsh(write_half.clone()))
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Some(SessionHandle::SerialPort { writer, .. }) => Ok(WriteTarget::Serial(writer.clone())),
             None => Err("Session not found".to_string()),
         }
     }?;
 
-    if let Some(writer) = target.0 {
-        tokio::task::spawn_blocking(move || {
-            let mut w = writer.lock().map_err(|_| "Terminal writer lock poisoned".to_string())?;
-            w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
-            w.flush().map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        return Ok(());
-    }
-
-    if let Some(write_half) = target.1 {
-        let wh = write_half.lock().await;
-        wh.data(data.as_bytes()).await.map_err(|e| e.to_string())?;
+    match target {
+        WriteTarget::LocalPty(writer) => {
+            tokio::task::spawn_blocking(move || {
+                let mut w = writer.lock().map_err(|_| "Terminal writer lock poisoned".to_string())?;
+                w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+                w.flush().map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        WriteTarget::RemoteSsh(write_half) => {
+            let wh = write_half.lock().await;
+            wh.data(data.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        WriteTarget::Serial(writer) => {
+            tokio::task::spawn_blocking(move || {
+                let mut w = writer.lock().map_err(|_| "Serial writer lock poisoned".to_string())?;
+                w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+                w.flush().map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
     }
     Ok(())
 }
@@ -706,6 +1224,8 @@ async fn terminal_resize(
         match sessions.get(&session_id) {
             Some(SessionHandle::LocalPty { master, .. }) => Ok((Some(master.clone()), None)),
             Some(SessionHandle::RemoteSsh { write_half, .. }) => Ok((None, Some(write_half.clone()))),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Some(SessionHandle::SerialPort { .. }) => return Ok(()),
             None => Err("Session not found".to_string()),
         }
     }?;
@@ -759,6 +1279,23 @@ async fn terminal_close(state: State<'_, TerminalState>, session_id: String) -> 
                 let _ = s
                     .disconnect(Disconnect::ByApplication, "Closed by user", "en")
                     .await;
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            SessionHandle::SerialPort {
+                writer,
+                stop,
+                reader_thread,
+            } => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(writer);
+                    if let Ok(mut guard) = reader_thread.lock() {
+                        if let Some(handle) = guard.take() {
+                            let _ = handle.join();
+                        }
+                    }
+                })
+                .await;
             }
         }
     }
@@ -820,7 +1357,7 @@ fn sftp_pool_key(cfg: &SftpConnectionConfig) -> String {
 async fn open_sftp_session(
     cfg: &SftpConnectionConfig,
 ) -> Result<(client::Handle<SshClientHandler>, SftpSession), String> {
-    let session = establish_ssh_session(
+    let (session, _) = establish_ssh_session(
         cfg.address.trim(),
         cfg.port.unwrap_or(22),
         cfg.username.trim(),
@@ -1236,7 +1773,7 @@ async fn tunnel_start(
         .await
         .map_err(|e| format!("Failed to bind local port {}: {}", config.local_port, e))?;
 
-    let session = establish_ssh_session(
+    let (session, _) = establish_ssh_session(
         config.address.trim(),
         config.port.unwrap_or(22),
         config.username.trim(),
@@ -1468,6 +2005,7 @@ pub fn run() {
             terminal_write,
             terminal_resize,
             terminal_close,
+            serial_list_ports,
             ssh_trust_host_key,
             ssh_generate_keypair,
             tunnel_start,
@@ -1487,4 +2025,186 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::server;
+
+    struct AcceptAllTestHandler;
+
+    impl client::Handler for AcceptAllTestHandler {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _server_public_key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    struct DummyServerHandler;
+
+    impl server::Handler for DummyServerHandler {
+        type Error = russh::Error;
+    }
+
+    async fn spawn_test_ssh_server(config: Arc<server::Config>) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    let _ = server::run_stream(cfg, stream, DummyServerHandler).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn legacy_cisco_ssh_fallback_connects_when_modern_fails() {
+        let mut rng = rand::rng();
+        let rsa = ssh_key::private::RsaKeypair::random(&mut rng, 1024)
+            .expect("generate 1024-bit RSA host key");
+        let host_key = PrivateKey::from(rsa);
+
+        let legacy_only = Preferred {
+            kex: Cow::Borrowed(&[kex::DH_G1_SHA1]),
+            host_key_certificates: Cow::Borrowed(&[]),
+            key: Cow::Borrowed(&[ssh_key::Algorithm::Rsa { hash: None }]),
+            cipher: Cow::Borrowed(&[cipher::TRIPLE_DES_CBC]),
+            mac: Cow::Borrowed(&[mac::HMAC_SHA1]),
+            compression: Cow::Borrowed(&[russh::compression::NONE]),
+        };
+
+        let server_cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            preferred: legacy_only,
+            ..Default::default()
+        });
+
+        let (port, server_task) = spawn_test_ssh_server(server_cfg).await;
+
+        let modern_err = client::connect(
+            build_ssh_client_config(false),
+            ("127.0.0.1", port),
+            AcceptAllTestHandler,
+        )
+        .await
+        .err()
+        .expect("modern client should reject legacy-only Cisco server");
+        assert!(
+            matches!(modern_err, russh::Error::NoCommonAlgo { .. }),
+            "expected NoCommonAlgo, got {:?}",
+            modern_err
+        );
+
+        let (session, used_legacy) =
+            connect_ssh_with_fallback("127.0.0.1", port, |_| AcceptAllTestHandler)
+                .await
+                .expect("legacy fallback should connect to legacy-only server");
+        assert!(used_legacy, "expected used_legacy == true");
+
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "test done", "en")
+            .await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn modern_ssh_connects_without_legacy_fallback() {
+        let mut rng = rand::rng();
+        let host_key = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
+            .expect("generate Ed25519 host key");
+
+        let server_cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+
+        let (port, server_task) = spawn_test_ssh_server(server_cfg).await;
+
+        let (session, used_legacy) =
+            connect_ssh_with_fallback("127.0.0.1", port, |_| AcceptAllTestHandler)
+                .await
+                .expect("modern SSH server should connect");
+        assert!(!used_legacy, "expected used_legacy == false");
+
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "test done", "en")
+            .await;
+        server_task.abort();
+    }
+
+    #[test]
+    fn parse_serial_params_defaults_and_validation() {
+        let defaults = parse_serial_params(None, None, None, None, None).expect("default params");
+        assert_eq!(
+            defaults,
+            ValidatedSerialParams {
+                baud_rate: 9600,
+                data_bits: 8,
+                parity: ParsedParity::None,
+                stop_bits: 1,
+                flow_control: ParsedFlowControl::None,
+            }
+        );
+
+        let custom = parse_serial_params(
+            Some(115200),
+            Some(7),
+            Some("EVEN"),
+            Some(2),
+            Some("hardware"),
+        )
+        .expect("custom params");
+        assert_eq!(
+            custom,
+            ValidatedSerialParams {
+                baud_rate: 115200,
+                data_bits: 7,
+                parity: ParsedParity::Even,
+                stop_bits: 2,
+                flow_control: ParsedFlowControl::Hardware,
+            }
+        );
+
+        assert!(parse_serial_params(Some(0), None, None, None, None).is_err());
+        assert!(parse_serial_params(None, Some(9), None, None, None).is_err());
+        assert!(parse_serial_params(None, None, Some("mark"), None, None).is_err());
+        assert!(parse_serial_params(None, None, None, Some(3), None).is_err());
+        assert!(parse_serial_params(None, None, None, None, Some("dtr")).is_err());
+    }
+
+    #[test]
+    fn normalize_serial_port_list_prefers_usb_and_filters_macos_tty() {
+        let input = vec![
+            SerialPortInfo {
+                port_name: "/dev/cu.Bluetooth-Incoming-Port".to_string(),
+                description: "Bluetooth Serial".to_string(),
+                port_type: "bluetooth".to_string(),
+            },
+            SerialPortInfo {
+                port_name: "/dev/tty.usbserial-1410".to_string(),
+                description: "FT232R USB UART".to_string(),
+                port_type: "usb".to_string(),
+            },
+            SerialPortInfo {
+                port_name: "/dev/cu.usbserial-1410".to_string(),
+                description: "FT232R USB UART".to_string(),
+                port_type: "usb".to_string(),
+            },
+        ];
+
+        let filtered = normalize_serial_port_list(input, true);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].port_name, "/dev/cu.usbserial-1410");
+        assert_eq!(filtered[1].port_name, "/dev/cu.Bluetooth-Incoming-Port");
+    }
 }

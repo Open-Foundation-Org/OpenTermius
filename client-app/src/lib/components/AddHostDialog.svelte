@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { X, Server, ChevronDown, ChevronRight, Radio, Network, Eye, EyeOff } from '@lucide/svelte';
+  import { X, Server, ChevronDown, ChevronRight, Radio, Network, Eye, EyeOff, Cable, RefreshCw } from '@lucide/svelte';
   import { api } from '../api/client';
   import { decryptVaultPayload } from '../crypto/vault';
+  import type { ConnectionType, SerialFlowControl, SerialParity } from '../types';
 
   interface Props {
     isOpen: boolean;
@@ -13,10 +14,20 @@
 
   let { isOpen, initialHost = null, activeVaultId, onClose, onSave }: Props = $props();
 
+  let connectionType = $state<ConnectionType>('ssh');
   let label = $state('');
   let address = $state('');
   let port = $state(22);
   let username = $state('root');
+  let serialPort = $state('');
+  let baudRate = $state(9600);
+  let dataBits = $state<5 | 6 | 7 | 8>(8);
+  let parity = $state<SerialParity>('none');
+  let stopBits = $state<1 | 2>(1);
+  let flowControl = $state<SerialFlowControl>('none');
+  let availablePorts = $state<Array<{ portName: string; description: string; portType: string }>>([]);
+  let isScanningPorts = $state(false);
+  let portScanError = $state<string | null>(null);
   let credMode = $state<'manual' | 'identity' | 'keychain'>('manual');
   let authType = $state<'password' | 'key'>('password');
   let password = $state('');
@@ -106,14 +117,43 @@
     }
   }
 
+  async function scanSerialPorts() {
+    isScanningPorts = true;
+    portScanError = null;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const ports = await invoke<Array<{ portName: string; description: string; portType: string }>>('serial_list_ports');
+      availablePorts = Array.isArray(ports) ? ports : [];
+      if (!serialPort.trim() && availablePorts.length > 0) {
+        serialPort = availablePorts[0].portName;
+      }
+    } catch (err: unknown) {
+      availablePorts = [];
+      portScanError = err instanceof Error ? err.message : 'Unable to scan serial ports on this platform';
+    } finally {
+      isScanningPorts = false;
+    }
+  }
+
   $effect(() => {
     if (isOpen) {
       loadVaultCredentials();
       if (initialHost) {
+        connectionType = initialHost.connectionType === 'serial' ? 'serial' : 'ssh';
         label = initialHost.label || '';
         address = initialHost.address || '';
         port = initialHost.port || 22;
         username = initialHost.username || 'root';
+        serialPort = initialHost.serialPort || (connectionType === 'serial' ? initialHost.address || '' : '');
+        baudRate = Number(initialHost.baudRate) || 9600;
+        const db = Number(initialHost.dataBits);
+        dataBits = db === 5 || db === 6 || db === 7 || db === 8 ? db : 8;
+        parity = initialHost.parity === 'odd' || initialHost.parity === 'even' ? initialHost.parity : 'none';
+        stopBits = Number(initialHost.stopBits) === 2 ? 2 : 1;
+        flowControl =
+          initialHost.flowControl === 'software' || initialHost.flowControl === 'hardware'
+            ? initialHost.flowControl
+            : 'none';
         authType = initialHost.authType || 'password';
         password = initialHost.password || '';
         privateKey = initialHost.privateKey || '';
@@ -141,11 +181,22 @@
           (initialHost.group && initialHost.group !== 'Default') ||
             (Array.isArray(initialHost.tags) && initialHost.tags.length > 0)
         );
+        if (connectionType === 'serial') {
+          void scanSerialPorts();
+        }
       } else {
+        connectionType = 'ssh';
         label = '';
         address = '';
         port = 22;
         username = 'root';
+        serialPort = '';
+        baudRate = 9600;
+        dataBits = 8;
+        parity = 'none';
+        stopBits = 1;
+        flowControl = 'none';
+        portScanError = null;
         authType = 'password';
         password = '';
         privateKey = '';
@@ -167,6 +218,40 @@
 
   function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
+    if (connectionType === 'serial') {
+      const cleanPort = serialPort.trim();
+      if (!cleanPort) return;
+      onSave({
+        id: initialHost?.id || crypto.randomUUID(),
+        connectionType: 'serial',
+        label: label.trim() || cleanPort,
+        address: cleanPort,
+        port: baudRate || 9600,
+        username: 'serial',
+        serialPort: cleanPort,
+        baudRate: Number(baudRate) || 9600,
+        dataBits,
+        parity,
+        stopBits,
+        flowControl,
+        authType: 'password',
+        identityId: '',
+        keyId: '',
+        password: '',
+        privateKey: '',
+        passphrase: '',
+        useMosh: false,
+        group: group || 'Default',
+        tags: tags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        pingMs: initialHost?.pingMs || 0
+      });
+      onClose();
+      return;
+    }
+
     // Always re-apply selected Identity or Keychain right before saving (prevents stale/empty credentials)
     if (credMode === 'identity' && selectedIdentityId) {
       handleSelectIdentity(selectedIdentityId);
@@ -176,6 +261,7 @@
     const cleanAddr = address.trim() || '127.0.0.1';
     onSave({
       id: initialHost?.id || crypto.randomUUID(),
+      connectionType: 'ssh',
       label: label.trim() || cleanAddr,
       address: cleanAddr,
       port: port || 22,
@@ -209,8 +295,12 @@
     <div class="w-full h-full sm:h-auto sm:max-w-lg sm:max-h-[85dvh] flex flex-col overflow-y-auto rounded-none sm:rounded-2xl sm:border sm:border-[#262635] bg-[#14141d] p-5 pb-[calc(1.25rem+var(--sab))] sm:p-6 shadow-2xl space-y-5 animate-in fade-in duration-150 sm:my-auto">
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-3">
-          <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-            <Server class="h-5 w-5" />
+          <div class="flex h-10 w-10 items-center justify-center rounded-xl border {connectionType === 'serial' ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'}">
+            {#if connectionType === 'serial'}
+              <Cable class="h-5 w-5" />
+            {:else}
+              <Server class="h-5 w-5" />
+            {/if}
           </div>
           <h3 class="text-lg sm:text-base font-bold text-white">
             {initialHost?.id ? 'Edit Host' : 'New Host'}
@@ -218,6 +308,29 @@
         </div>
         <button type="button" onclick={onClose} class="text-neutral-400 hover:text-white p-2 rounded-xl hover:bg-[#20202c]">
           <X class="h-5 w-5 sm:h-4 sm:w-4" />
+        </button>
+      </div>
+
+      <!-- Connection Type Switcher -->
+      <div class="grid grid-cols-2 gap-1 rounded-xl border border-[#252535] bg-[#0e0e14] p-1">
+        <button
+          type="button"
+          onclick={() => (connectionType = 'ssh')}
+          class="flex items-center justify-center gap-2 rounded-lg py-2 text-xs font-semibold transition cursor-pointer {connectionType === 'ssh' ? 'bg-emerald-600 text-white shadow' : 'text-neutral-400 hover:text-white'}"
+        >
+          <Server class="h-3.5 w-3.5" />
+          <span>SSH</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            connectionType = 'serial';
+            void scanSerialPorts();
+          }}
+          class="flex items-center justify-center gap-2 rounded-lg py-2 text-xs font-semibold transition cursor-pointer {connectionType === 'serial' ? 'bg-cyan-600 text-white shadow' : 'text-neutral-400 hover:text-white'}"
+        >
+          <Cable class="h-3.5 w-3.5" />
+          <span>Serial</span>
         </button>
       </div>
 
@@ -229,11 +342,137 @@
             id="host-label"
             type="text"
             bind:value={label}
-            placeholder="e.g. Prod Server (defaults to IP)"
+            placeholder={connectionType === 'serial' ? 'e.g. Cisco Core Switch (Console)' : 'e.g. Prod Server (defaults to IP)'}
             class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-3.5 py-3 sm:py-2.5 text-base sm:text-xs text-white placeholder-neutral-500 outline-none focus:border-emerald-500"
           />
         </div>
 
+        {#if connectionType === 'serial'}
+          <div class="space-y-3">
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <label for="serial-port-input" class="block text-neutral-300 font-medium">Serial Port</label>
+                <button
+                  type="button"
+                  onclick={() => void scanSerialPorts()}
+                  disabled={isScanningPorts}
+                  class="flex items-center gap-1.5 rounded-lg border border-[#28283c] bg-[#141420] px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-[#1b1b2b] disabled:opacity-50 transition cursor-pointer"
+                >
+                  <RefreshCw class="h-3 w-3 {isScanningPorts ? 'animate-spin' : ''}" />
+                  <span>{isScanningPorts ? 'Scanning...' : 'Scan Ports'}</span>
+                </button>
+              </div>
+
+              {#if availablePorts.length > 0}
+                <select
+                  aria-label="Detected Serial Ports"
+                  value={availablePorts.some((p) => p.portName === serialPort) ? serialPort : ''}
+                  onchange={(e) => {
+                    if (e.currentTarget.value) serialPort = e.currentTarget.value;
+                  }}
+                  class="mb-2 w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-3 py-2.5 text-sm sm:text-xs text-white outline-none focus:border-cyan-500"
+                >
+                  <option value="" disabled>-- Choose detected adapter --</option>
+                  {#each availablePorts as p (p.portName)}
+                    <option value={p.portName}>{p.portName} — {p.description}</option>
+                  {/each}
+                </select>
+              {/if}
+
+              <input
+                id="serial-port-input"
+                type="text"
+                bind:value={serialPort}
+                placeholder="/dev/cu.usbserial-0001 or COM3"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck={false}
+                class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-3.5 py-3 sm:py-2.5 font-mono text-base sm:text-xs text-white placeholder-neutral-500 outline-none focus:border-cyan-500"
+                required
+              />
+
+              {#if portScanError}
+                <p class="mt-1.5 text-[11px] text-amber-400">{portScanError}</p>
+              {:else if !isScanningPorts && availablePorts.length === 0}
+                <p class="mt-1.5 text-[11px] text-neutral-500">
+                  No USB-Serial adapter detected yet. Plug in your console cable and click Scan Ports, or type the port path manually.
+                </p>
+              {/if}
+            </div>
+
+            <div>
+              <label for="serial-baud" class="block text-neutral-300 font-medium mb-1.5">Baud Rate</label>
+              <select
+                id="serial-baud"
+                bind:value={baudRate}
+                class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-3.5 py-2.5 font-mono text-sm sm:text-xs text-white outline-none focus:border-cyan-500"
+              >
+                <option value={1200}>1200</option>
+                <option value={2400}>2400</option>
+                <option value={4800}>4800</option>
+                <option value={9600}>9600 (Default Cisco / Switch)</option>
+                <option value={19200}>19200</option>
+                <option value={38400}>38400</option>
+                <option value={57600}>57600</option>
+                <option value={115200}>115200 (MikroTik / Modern Console)</option>
+                <option value={230400}>230400</option>
+                <option value={460800}>460800</option>
+                <option value={921600}>921600</option>
+              </select>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div>
+                <label for="serial-databits" class="block text-neutral-400 text-[11px] mb-1">Data Bits</label>
+                <select
+                  id="serial-databits"
+                  bind:value={dataBits}
+                  class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-cyan-500"
+                >
+                  <option value={8}>8</option>
+                  <option value={7}>7</option>
+                  <option value={6}>6</option>
+                  <option value={5}>5</option>
+                </select>
+              </div>
+              <div>
+                <label for="serial-parity" class="block text-neutral-400 text-[11px] mb-1">Parity</label>
+                <select
+                  id="serial-parity"
+                  bind:value={parity}
+                  class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-2.5 py-2 text-xs text-white outline-none focus:border-cyan-500"
+                >
+                  <option value="none">None</option>
+                  <option value="odd">Odd</option>
+                  <option value="even">Even</option>
+                </select>
+              </div>
+              <div>
+                <label for="serial-stopbits" class="block text-neutral-400 text-[11px] mb-1">Stop Bits</label>
+                <select
+                  id="serial-stopbits"
+                  bind:value={stopBits}
+                  class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-cyan-500"
+                >
+                  <option value={1}>1</option>
+                  <option value={2}>2</option>
+                </select>
+              </div>
+              <div>
+                <label for="serial-flow" class="block text-neutral-400 text-[11px] mb-1">Flow Control</label>
+                <select
+                  id="serial-flow"
+                  bind:value={flowControl}
+                  class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-2.5 py-2 text-xs text-white outline-none focus:border-cyan-500"
+                >
+                  <option value="none">None</option>
+                  <option value="software">XON/XOFF</option>
+                  <option value="hardware">RTS/CTS</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        {:else}
         <div class="grid grid-cols-4 gap-2.5">
           <div class="col-span-3">
             <label for="host-addr" class="block text-neutral-300 font-medium mb-1.5">Host / IP</label>
@@ -411,6 +650,7 @@
             </div>
           {/if}
         </div>
+        {/if}
 
         <!-- Collapsible Advanced Options -->
         <button

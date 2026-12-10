@@ -8,17 +8,26 @@
     Folder,
     MoreVertical,
     Copy,
-    CopyPlus
+    CopyPlus,
+    Cable
   } from '@lucide/svelte';
   import { platform } from '../stores/platform.svelte';
   import { toast } from '../stores/toast.svelte';
+  import type { ConnectionType, SerialFlowControl, SerialParity } from '../types';
 
   interface HostItem {
     id: string;
+    connectionType?: ConnectionType;
     label: string;
     address: string;
     port: number;
     username: string;
+    serialPort?: string;
+    baudRate?: number;
+    dataBits?: 5 | 6 | 7 | 8;
+    parity?: SerialParity;
+    stopBits?: 1 | 2;
+    flowControl?: SerialFlowControl;
     authType?: 'password' | 'key';
     password?: string;
     privateKey?: string;
@@ -41,11 +50,22 @@
 
   let { host, onConnect, onEdit, onDuplicate, onDelete, onMove, onOpenSftp }: Props = $props();
   let isMenuOpen = $state(false);
+  let isSerial = $derived(host.connectionType === 'serial');
+  let serialSummary = $derived.by(() => {
+    const portPath = host.serialPort || host.address;
+    const baud = host.baudRate || host.port || 9600;
+    const db = host.dataBits || 8;
+    const pChar = host.parity === 'odd' ? 'O' : host.parity === 'even' ? 'E' : 'N';
+    const sb = host.stopBits || 1;
+    return `${portPath} · ${baud} ${db}${pChar}${sb}`;
+  });
 
   async function copyHostTarget() {
-    const cmd = host.port && host.port !== 22
-      ? `ssh -p ${host.port} ${host.username}@${host.address}`
-      : `ssh ${host.username}@${host.address}`;
+    const cmd = isSerial
+      ? `screen ${host.serialPort || host.address} ${host.baudRate || host.port || 9600}`
+      : host.port && host.port !== 22
+        ? `ssh -p ${host.port} ${host.username}@${host.address}`
+        : `ssh ${host.username}@${host.address}`;
     try {
       await navigator.clipboard.writeText(cmd);
       toast.success(`Copied: ${cmd}`);
@@ -67,7 +87,9 @@
     >
       <div class="flex items-center gap-3 min-w-0 flex-1">
         <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] text-zinc-300 border border-white/[0.06]">
-          {#if host.useMosh}
+          {#if isSerial}
+            <Cable class="h-4.5 w-4.5 text-cyan-400" />
+          {:else if host.useMosh}
             <Radio class="h-4.5 w-4.5 text-emerald-400" />
           {:else}
             <Terminal class="h-4.5 w-4.5 text-emerald-400" />
@@ -79,12 +101,14 @@
             <h3 class="text-sm font-semibold text-zinc-100 truncate tracking-tight">
               {host.label}
             </h3>
-            {#if host.useMosh}
+            {#if isSerial}
+              <span class="shrink-0 rounded bg-cyan-500/15 border border-cyan-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-300 uppercase">Serial</span>
+            {:else if host.useMosh}
               <span class="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-semibold text-zinc-300 uppercase">Mosh</span>
             {/if}
           </div>
           <p class="text-[11.5px] text-zinc-400 font-mono truncate mt-0.5">
-            {host.username}@{host.address}:{host.port}
+            {isSerial ? serialSummary : `${host.username}@${host.address}:${host.port}`}
           </p>
         </div>
       </div>
@@ -118,17 +142,23 @@
           <div class="mx-auto h-1 w-9 rounded-full bg-zinc-700"></div>
           <div class="px-1 py-2 border-b border-white/[0.07]">
             <p class="text-sm font-semibold text-zinc-100 truncate">{host.label}</p>
-            <p class="text-xs font-mono text-zinc-400 truncate">{host.username}@{host.address}:{host.port}</p>
+            <p class="text-xs font-mono text-zinc-400 truncate">
+              {isSerial ? serialSummary : `${host.username}@${host.address}:${host.port}`}
+            </p>
           </div>
           <div class="space-y-0.5 pt-1">
             <button
               type="button"
               onclick={() => { isMenuOpen = false; onConnect(host); }}
-              class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold text-emerald-400 active:bg-white/[0.06]"
+              class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold {isSerial ? 'text-cyan-400' : 'text-emerald-400'} active:bg-white/[0.06]"
             >
-              <Terminal class="h-4 w-4" /> Connect SSH
+              {#if isSerial}
+                <Cable class="h-4 w-4" /> Connect Serial
+              {:else}
+                <Terminal class="h-4 w-4" /> Connect SSH
+              {/if}
             </button>
-            {#if onOpenSftp}
+            {#if onOpenSftp && !isSerial}
               <button
                 type="button"
                 onclick={() => { isMenuOpen = false; onOpenSftp(host); }}
@@ -142,7 +172,7 @@
               onclick={() => { isMenuOpen = false; void copyHostTarget(); }}
               class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-zinc-200 active:bg-white/[0.06]"
             >
-              <Copy class="h-4 w-4 text-zinc-400" /> Copy SSH Command
+              <Copy class="h-4 w-4 text-zinc-400" /> {isSerial ? 'Copy Screen Command' : 'Copy SSH Command'}
             </button>
             {#if onEdit}
               <button
@@ -196,8 +226,10 @@
       class="group flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#121217] px-3.5 py-3 transition-all duration-150 hover:border-emerald-500/30 hover:bg-[#16161d] cursor-pointer"
     >
       <div class="flex items-center gap-3 min-w-0 flex-1">
-        <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] border border-white/[0.06] text-zinc-400 group-hover:text-emerald-400 group-hover:border-emerald-500/25 transition-colors">
-          {#if host.useMosh}
+        <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] border border-white/[0.06] text-zinc-400 {isSerial ? 'group-hover:text-cyan-400 group-hover:border-cyan-500/25' : 'group-hover:text-emerald-400 group-hover:border-emerald-500/25'} transition-colors">
+          {#if isSerial}
+            <Cable class="h-4 w-4" />
+          {:else if host.useMosh}
             <Radio class="h-4 w-4" />
           {:else}
             <Terminal class="h-4 w-4" />
@@ -209,7 +241,11 @@
             <h3 class="text-[13px] font-semibold tracking-tight text-zinc-100 group-hover:text-white truncate">
               {host.label}
             </h3>
-            {#if host.useMosh}
+            {#if isSerial}
+              <span class="shrink-0 rounded bg-cyan-500/15 border border-cyan-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-300 uppercase">
+                Serial
+              </span>
+            {:else if host.useMosh}
               <span class="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-semibold text-zinc-300 uppercase">
                 Mosh
               </span>
@@ -217,9 +253,13 @@
           </div>
           <p
             class="text-[11px] text-zinc-400 font-mono truncate mt-0.5"
-            title={`${host.username}@${host.address}:${host.port}`}
+            title={isSerial ? serialSummary : `${host.username}@${host.address}:${host.port}`}
           >
-            {host.username}@{host.address}{#if host.port && host.port !== 22}:{host.port}{/if}
+            {#if isSerial}
+              {serialSummary}
+            {:else}
+              {host.username}@{host.address}{#if host.port && host.port !== 22}:{host.port}{/if}
+            {/if}
           </p>
           {#if host.tags && host.tags.length > 0}
             <div class="flex items-center gap-1 mt-1.5 overflow-hidden">
@@ -262,11 +302,15 @@
         <button
           type="button"
           onclick={() => { isMenuOpen = false; onConnect(host); }}
-          class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-emerald-400 font-medium hover:bg-white/[0.06] transition cursor-pointer"
+          class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 {isSerial ? 'text-cyan-400' : 'text-emerald-400'} font-medium hover:bg-white/[0.06] transition cursor-pointer"
         >
-          <Terminal class="h-3.5 w-3.5" /> Connect SSH
+          {#if isSerial}
+            <Cable class="h-3.5 w-3.5" /> Connect Serial
+          {:else}
+            <Terminal class="h-3.5 w-3.5" /> Connect SSH
+          {/if}
         </button>
-        {#if onOpenSftp}
+        {#if onOpenSftp && !isSerial}
           <button
             type="button"
             onclick={() => { isMenuOpen = false; onOpenSftp(host); }}
@@ -280,7 +324,7 @@
           onclick={() => { isMenuOpen = false; void copyHostTarget(); }}
           class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-zinc-200 hover:bg-white/[0.06] transition cursor-pointer"
         >
-          <Copy class="h-3.5 w-3.5 text-zinc-400" /> Copy SSH Command
+          <Copy class="h-3.5 w-3.5 text-zinc-400" /> {isSerial ? 'Copy Screen Command' : 'Copy SSH Command'}
         </button>
         {#if onEdit || onMove || onDelete}
           <div class="my-1 border-t border-white/[0.06]"></div>

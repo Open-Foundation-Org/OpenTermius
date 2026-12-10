@@ -118,7 +118,8 @@ opentermius/
   - **Jump Host (Bastion)**: ProxyJump SSH chaining between hosts.
   - **Dynamic SOCKS5**: Local SOCKS5 proxy server routed through SSH (`ssh -D`).
   - **Local Port Forwarding**: Direct TCP mapping (`127.0.0.1:localPort -> remoteHost:remotePort`).
-  - Stored in Supabase PostgreSQL under `vault_items` table with `kind: 'tunnel'`.
+  - Stored in PostgreSQL under `vault_items` table with `kind: 'tunnel'`.
+- **Native Serial Console (`serialport`)**: RS-232 / USB-to-Serial console connections (`FTDI`, `CH340`, `CP210x`, `PL2303`) on macOS (`/dev/cu.*`), Windows (`COM*`), and Linux (`/dev/ttyUSB*`, `/dev/ttyACM*`) with configurable baud rate, data bits, parity, stop bits, and flow control (`serial_list_ports`, `terminal_open`). Stored in E2EE `host` vault items with `connectionType: 'serial'`.
 
 ### 5. SFTP File Manager Subsystem
 - **Native Rust SFTP Engine & Session Pool (`client-app/src-tauri/src/lib.rs`)**:

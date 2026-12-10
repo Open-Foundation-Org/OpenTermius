@@ -60,7 +60,8 @@
     Settings,
     LayoutGrid,
     Eye,
-    EyeOff
+    EyeOff,
+    Cable
   } from '@lucide/svelte';
 
   // Svelte 5 Runes State
@@ -294,6 +295,8 @@
   let authError = $state<string | null>(null);
   let isAuthLoading = $state(false);
 
+  import type { ConnectionType, SerialFlowControl, SerialParity } from './lib/types';
+
   // Backend Data State (4 UI States)
   let loadState = $state<'loading' | 'success' | 'empty' | 'error'>('loading');
   let errorMessage = $state<string | null>(null);
@@ -301,15 +304,24 @@
   let vaults = $state<ApiVault[]>([]);
   let hosts = $state<Array<{
     id: string;
+    connectionType?: ConnectionType;
     label: string;
     address: string;
     port: number;
     username: string;
+    serialPort?: string;
+    baudRate?: number;
+    dataBits?: 5 | 6 | 7 | 8;
+    parity?: SerialParity;
+    stopBits?: 1 | 2;
+    flowControl?: SerialFlowControl;
     tags: string[];
     useMosh?: boolean;
     pingMs: number;
     group: string;
   }>>([]);
+
+  let sshHosts = $derived(hosts.filter((h) => h.connectionType !== 'serial'));
 
   let quickConnectHosts = $derived(
     hosts.filter((h) => {
@@ -318,6 +330,7 @@
       return (
         h.label.toLowerCase().includes(q) ||
         h.address.toLowerCase().includes(q) ||
+        (h.serialPort || '').toLowerCase().includes(q) ||
         h.username.toLowerCase().includes(q) ||
         (h.group || '').toLowerCase().includes(q)
       );
@@ -331,6 +344,7 @@
       return (
         h.label.toLowerCase().includes(q) ||
         h.address.toLowerCase().includes(q) ||
+        (h.serialPort || '').toLowerCase().includes(q) ||
         h.username.toLowerCase().includes(q) ||
         (h.group || '').toLowerCase().includes(q)
       );
@@ -487,10 +501,17 @@
           const resolvedAuthType = linkedId?.authType || parsed?.authType || 'password';
           return {
             id: item.id,
+            connectionType: parsed?.connectionType === 'serial' ? 'serial' : 'ssh',
             label: item.label,
-            address: parsed?.address || '127.0.0.1',
-            port: parsed?.port || 22,
+            address: parsed?.address || parsed?.serialPort || '127.0.0.1',
+            port: parsed?.port || parsed?.baudRate || 22,
             username: linkedId?.username || parsed?.username || 'root',
+            serialPort: parsed?.serialPort || '',
+            baudRate: parsed?.baudRate || 9600,
+            dataBits: parsed?.dataBits || 8,
+            parity: parsed?.parity || 'none',
+            stopBits: parsed?.stopBits || 1,
+            flowControl: parsed?.flowControl || 'none',
             authType: resolvedAuthType,
             identityId: parsed?.identityId || '',
             keyId: parsed?.keyId || '',
@@ -572,9 +593,16 @@
     try {
       // Encrypt host connection payload client-side before sending to backend
       const payload = {
+        connectionType: hostData.connectionType || 'ssh',
         address: hostData.address,
         port: hostData.port,
         username: hostData.username,
+        serialPort: hostData.serialPort || '',
+        baudRate: hostData.baudRate || 9600,
+        dataBits: hostData.dataBits || 8,
+        parity: hostData.parity || 'none',
+        stopBits: hostData.stopBits || 1,
+        flowControl: hostData.flowControl || 'none',
         authType: hostData.authType,
         identityId: hostData.identityId || '',
         keyId: hostData.keyId || '',
@@ -677,9 +705,16 @@
       const targetVault = vaults.find((v) => v.id === targetVaultId);
       if (targetVault && targetVault.encrypted_key !== sourceVault.encrypted_key) {
         const payload = {
+          connectionType: targetHost.connectionType || 'ssh',
           address: targetHost.address,
           port: targetHost.port,
           username: targetHost.username,
+          serialPort: targetHost.serialPort || '',
+          baudRate: targetHost.baudRate || 9600,
+          dataBits: targetHost.dataBits || 8,
+          parity: targetHost.parity || 'none',
+          stopBits: targetHost.stopBits || 1,
+          flowControl: targetHost.flowControl || 'none',
           authType: targetHost.authType,
           identityId: targetHost.identityId || '',
           keyId: targetHost.keyId || '',
@@ -713,13 +748,21 @@
   }
 
   function handleConnect(host: any) {
+    const isSerial = host.connectionType === 'serial';
     terminalStore.openTab(
       host.id,
-      `${host.username}@${host.label}`,
+      isSerial ? host.label : `${host.username}@${host.label}`,
       {
+        connectionType: isSerial ? 'serial' : 'ssh',
         address: host.address,
         port: host.port,
         username: host.username,
+        serialPort: host.serialPort || (isSerial ? host.address : undefined),
+        baudRate: host.baudRate || (isSerial ? host.port : undefined),
+        dataBits: host.dataBits,
+        parity: host.parity,
+        stopBits: host.stopBits,
+        flowControl: host.flowControl,
         authType: host.authType,
         password: host.authType === 'key' ? '' : host.password,
         privateKey: host.authType === 'key' ? host.privateKey : '',
@@ -750,13 +793,21 @@
   }
 
   function handleConnectSplitHost(host: any) {
+    const isSerial = host.connectionType === 'serial';
     terminalStore.connectSplit(
       host.id,
       host.label,
       {
+        connectionType: isSerial ? 'serial' : 'ssh',
         address: host.address,
         port: host.port || 22,
         username: host.username || 'root',
+        serialPort: host.serialPort || (isSerial ? host.address : undefined),
+        baudRate: host.baudRate || (isSerial ? host.port : undefined),
+        dataBits: host.dataBits,
+        parity: host.parity,
+        stopBits: host.stopBits,
+        flowControl: host.flowControl,
         authType: host.authType || 'password',
         password: host.password || '',
         privateKey: host.privateKey || '',
@@ -1020,7 +1071,7 @@
     (window as any).AndroidClipboard?.setKeepAliveSessions?.(count);
   });
 
-  const APP_VERSION = '0.7.3';
+  const APP_VERSION = '0.8.0';
   type DesktopUpdate = Awaited<ReturnType<typeof import('@tauri-apps/plugin-updater').check>>;
   let availableUpdate = $state<DesktopUpdate | null>(null);
   let releaseFallback = $state<{ version: string; url: string } | null>(null);
@@ -2047,10 +2098,18 @@
                               class="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition cursor-pointer {i === splitSearchIdx ? 'border-emerald-500/45 bg-[#191925]' : 'border-transparent bg-[#121217] hover:border-emerald-500/30 hover:bg-[#171720]'}"
                             >
                               <div class="flex items-center gap-2.5 min-w-0">
-                                <Terminal class="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                {#if h.connectionType === 'serial'}
+                                  <Cable class="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                                {:else}
+                                  <Terminal class="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                {/if}
                                 <div class="min-w-0">
                                   <p class="text-xs font-medium text-neutral-100 truncate">{h.label}</p>
-                                  <p class="text-[11px] font-mono text-neutral-500 truncate">{h.username}@{h.address}:{h.port}</p>
+                                  <p class="text-[11px] font-mono text-neutral-500 truncate">
+                                    {h.connectionType === 'serial'
+                                      ? `${h.serialPort || h.address} · ${h.baudRate || 9600}`
+                                      : `${h.username}@${h.address}:${h.port}`}
+                                  </p>
                                 </div>
                               </div>
                               {#if h.group && h.group !== 'Default'}
@@ -2088,9 +2147,9 @@
 
         <!-- Other Views -->
         {#if activeNav === 'sftp'}
-          <SftpView {hosts} initialHostId={sftpSelectedHostId} />
+          <SftpView hosts={sshHosts} initialHostId={sftpSelectedHostId} />
         {:else if activeNav === 'tunnels'}
-          <TunnelsView activeVaultId={activeVault?.id} {hosts} />
+          <TunnelsView activeVaultId={activeVault?.id} hosts={sshHosts} />
         {:else if activeNav === 'keychain'}
         <KeychainView activeVaultId={activeVault?.id} />
       {:else if activeNav === 'identities'}
@@ -2584,13 +2643,24 @@
                 class="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition cursor-pointer group {i === quickConnectIdx ? 'bg-[#1c1c2a] ring-1 ring-emerald-500/40' : 'hover:bg-[#1c1c2a] active:bg-[#222234]'}"
               >
                 <div class="flex items-center gap-3 min-w-0">
-                  <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                    <Server class="h-4 w-4" />
+                  <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border {host.connectionType === 'serial' ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'}">
+                    {#if host.connectionType === 'serial'}
+                      <Cable class="h-4 w-4" />
+                    {:else}
+                      <Server class="h-4 w-4" />
+                    {/if}
                   </div>
                   <div class="min-w-0">
-                    <div class="text-xs font-semibold text-white truncate">{host.label}</div>
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-xs font-semibold text-white truncate">{host.label}</span>
+                      {#if host.connectionType === 'serial'}
+                        <span class="rounded bg-cyan-500/15 border border-cyan-500/25 px-1 py-0.2 text-[9px] font-semibold text-cyan-300 uppercase shrink-0">Serial</span>
+                      {/if}
+                    </div>
                     <div class="text-[11px] font-mono text-neutral-400 truncate">
-                      {host.username}@{host.address}:{host.port || 22}
+                      {host.connectionType === 'serial'
+                        ? `${host.serialPort || host.address} · ${host.baudRate || 9600}`
+                        : `${host.username}@${host.address}:${host.port || 22}`}
                     </div>
                   </div>
                 </div>

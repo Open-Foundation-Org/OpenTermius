@@ -55,6 +55,7 @@
   }: Props = $props();
 
   const activeSessionId = $derived(sessionId || hostId);
+  const isSerial = $derived(config?.connectionType === 'serial');
 
   let terminalContainer: HTMLDivElement | null = $state(null);
   let term: Terminal | null = null;
@@ -503,11 +504,16 @@
     try {
       const raw = localStorage.getItem('opentermius_session_logs');
       const list = raw ? JSON.parse(raw) : [];
+      const serialTarget = config?.serialPort || config?.address || '';
       const entry = {
         id: activeSessionId,
         hostLabel: title || config?.address || 'Local Shell',
-        target: config?.address ? `${config.username || 'root'}@${config.address}:${config.port || 22}` : 'local-pty',
-        mode: config?.address ? 'Native SSH' : 'Local PTY',
+        target: isSerial
+          ? `${serialTarget} (${config?.baudRate || config?.port || 9600} baud)`
+          : config?.address
+            ? `${config.username || 'root'}@${config.address}:${config.port || 22}`
+            : 'local-pty',
+        mode: isSerial ? 'Serial Console' : config?.address ? 'Native SSH' : 'Local PTY',
         startedAt: new Date().toISOString(),
         durationSec: 0
       };
@@ -620,7 +626,11 @@
     connectionState = 'connecting';
     errorMessage = null;
 
-    if (config?.address) {
+    if (isSerial) {
+      const targetPort = config?.serialPort || config?.address || '';
+      const baud = config?.baudRate || config?.port || 9600;
+      term?.writeln(`\x1b[1;36mOpening serial port ${targetPort} at ${baud} baud...\x1b[0m\r\n`);
+    } else if (config?.address) {
       term?.writeln(`\x1b[1;36mConnecting to ${config.username ? config.username + '@' : ''}${config.address}:${config.port || 22}...\x1b[0m\r\n`);
     }
 
@@ -652,12 +662,19 @@
       await invoke('terminal_open', {
         config: {
           session_id: activeSessionId,
+          connection_type: config?.connectionType || 'ssh',
           host: config?.address,
           port: config?.port || 22,
           username: config?.username,
           password: config?.password,
           private_key: config?.privateKey,
           passphrase: config?.passphrase,
+          serial_port: config?.serialPort || (isSerial ? config?.address : undefined),
+          baud_rate: config?.baudRate || (isSerial ? config?.port : undefined),
+          data_bits: config?.dataBits,
+          parity: config?.parity,
+          stop_bits: config?.stopBits,
+          flow_control: config?.flowControl,
           cols,
           rows
         }
@@ -1176,7 +1193,7 @@
       <div class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0a0a0c]/80 backdrop-blur-xs gap-3">
         <RefreshCw class="h-6 w-6 animate-spin text-emerald-400" />
         <p class="text-xs font-medium text-neutral-300">
-          {config?.address ? 'Initiating native SSH connection...' : 'Opening local terminal shell...'}
+          {isSerial ? 'Opening serial console...' : config?.address ? 'Initiating native SSH connection...' : 'Opening local terminal shell...'}
         </p>
       </div>
     {:else if connectionState === 'error'}
