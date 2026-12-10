@@ -109,7 +109,7 @@ opentermius/
 
 ### Operational Modes:
 - **Connect to Gateways (Cloud / Team Sync)**: Client connects to self-hosted Go backend via custom REST API URL (`http://<ip>:8080/api/v1`) and WebSocket bridge (`ws://<ip>:8080/ws`). Synchronizes vaults, items, and audit logs with remote PostgreSQL.
-- **Standalone Mode (Local-First Offline - Zero Open Ports)**: Client runs 100% locally with zero network requirement. All vault items, keys, and configurations are encrypted locally using WebCrypto (AES-256-GCM) in secure browser/desktop storage. In desktop apps, SSH sessions run via Native In-Memory PTY IPC (`portable-pty`) directly to the target SSH server without opening any local listening ports on the machine.
+- **Standalone Mode (Local-First Offline - Zero Open Ports)**: Client runs 100% locally with zero network requirement. All vault items, keys, and configurations are encrypted locally using WebCrypto (AES-256-GCM) and persisted atomically to native disk (`~/.opentermius/app_state.json` on desktop with `0600` Unix permissions, or `app_data_dir/app_state.json` on Android/iOS) alongside `localStorage` auto-migration so Windows WebView2 updates never reset user vaults or sessions. Microsoft Store (`\WindowsApps\`) builds skip NSIS self-updates so Store updates never create duplicate installations. In desktop apps, SSH sessions run via Native In-Memory PTY IPC (`portable-pty`) directly to the target SSH server without opening any local listening ports on the machine.
 
 ### Targets & Packaging:
 - **macOS Desktop**: Bundled via Tauri into native `.app` and `.dmg` (`aarch64` Apple Silicon & `x86_64` Intel).

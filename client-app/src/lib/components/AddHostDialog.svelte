@@ -9,10 +9,11 @@
     initialHost?: any;
     activeVaultId?: string;
     onClose: () => void;
-    onSave: (host: any) => void;
+    onSave: (host: any) => void | boolean | Promise<void | boolean>;
   }
 
   let { isOpen, initialHost = null, activeVaultId, onClose, onSave }: Props = $props();
+  let isSaving = $state(false);
 
   let connectionType = $state<ConnectionType>('ssh');
   let label = $state('');
@@ -216,12 +217,15 @@
     }
   });
 
-  function handleSubmit(e: SubmitEvent) {
+  async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
+    if (isSaving) return;
+
+    let payloadToSave: any;
     if (connectionType === 'serial') {
       const cleanPort = serialPort.trim();
       if (!cleanPort) return;
-      onSave({
+      payloadToSave = {
         id: initialHost?.id || crypto.randomUUID(),
         connectionType: 'serial',
         label: label.trim() || cleanPort,
@@ -247,40 +251,47 @@
           .map((t) => t.trim())
           .filter(Boolean),
         pingMs: initialHost?.pingMs || 0
-      });
-      onClose();
-      return;
+      };
+    } else {
+      // Always re-apply selected Identity or Keychain right before saving (prevents stale/empty credentials)
+      if (credMode === 'identity' && selectedIdentityId) {
+        handleSelectIdentity(selectedIdentityId);
+      } else if (credMode === 'keychain' && selectedKeyId) {
+        handleSelectKey(selectedKeyId);
+      }
+      const cleanAddr = address.trim() || '127.0.0.1';
+      payloadToSave = {
+        id: initialHost?.id || crypto.randomUUID(),
+        connectionType: 'ssh',
+        label: label.trim() || cleanAddr,
+        address: cleanAddr,
+        port: port || 22,
+        username: username.trim() || 'root',
+        authType,
+        identityId: credMode === 'identity' ? selectedIdentityId : '',
+        keyId: credMode === 'keychain' ? selectedKeyId : '',
+        password: authType === 'password' ? password : '',
+        privateKey: authType === 'key' ? privateKey : '',
+        passphrase: authType === 'key' ? passphrase : '',
+        useMosh: false,
+        group: group || 'Default',
+        tags: tags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        pingMs: initialHost?.pingMs || Math.floor(Math.random() * 25) + 10
+      };
     }
 
-    // Always re-apply selected Identity or Keychain right before saving (prevents stale/empty credentials)
-    if (credMode === 'identity' && selectedIdentityId) {
-      handleSelectIdentity(selectedIdentityId);
-    } else if (credMode === 'keychain' && selectedKeyId) {
-      handleSelectKey(selectedKeyId);
+    isSaving = true;
+    try {
+      const res = await onSave(payloadToSave);
+      if (res !== false) {
+        onClose();
+      }
+    } finally {
+      isSaving = false;
     }
-    const cleanAddr = address.trim() || '127.0.0.1';
-    onSave({
-      id: initialHost?.id || crypto.randomUUID(),
-      connectionType: 'ssh',
-      label: label.trim() || cleanAddr,
-      address: cleanAddr,
-      port: port || 22,
-      username: username.trim() || 'root',
-      authType,
-      identityId: credMode === 'identity' ? selectedIdentityId : '',
-      keyId: credMode === 'keychain' ? selectedKeyId : '',
-      password: authType === 'password' ? password : '',
-      privateKey: authType === 'key' ? privateKey : '',
-      passphrase: authType === 'key' ? passphrase : '',
-      useMosh: false,
-      group: group || 'Default',
-      tags: tags
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean),
-      pingMs: initialHost?.pingMs || Math.floor(Math.random() * 25) + 10
-    });
-    onClose();
   }
 </script>
 
@@ -705,9 +716,10 @@
           </button>
           <button
             type="submit"
-            class="rounded-xl sm:rounded-lg bg-emerald-600 px-5 py-3 sm:py-2 text-sm sm:text-xs font-semibold text-white shadow hover:bg-emerald-500 transition active:scale-95"
+            disabled={isSaving}
+            class="rounded-xl sm:rounded-lg bg-emerald-600 px-5 py-3 sm:py-2 text-sm sm:text-xs font-semibold text-white shadow hover:bg-emerald-500 disabled:opacity-50 transition active:scale-95"
           >
-            {initialHost?.id ? 'Update Host' : 'Save Host'}
+            {isSaving ? 'Saving...' : initialHost?.id ? 'Update Host' : 'Save Host'}
           </button>
         </div>
       </form>

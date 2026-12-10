@@ -14,7 +14,7 @@ use russh::keys::{decode_secret_key, ssh_key, PrivateKey, PrivateKeyWithHashAlg,
 use russh::{cipher, client, kex, mac, ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1979,6 +1979,151 @@ async fn local_fs_rename(old_path: String, new_path: String) -> Result<(), Strin
         .map_err(|e| e.to_string())?
 }
 
+// ============================================================================
+// Native Atomic App Store & Windows Store Detection
+// ============================================================================
+
+#[derive(Default)]
+pub struct AppStoreState {
+    lock: Mutex<()>,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn is_windows_store_exe_path(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\windowsapps\\")
+}
+
+#[tauri::command]
+fn is_store_package() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::current_exe()
+            .ok()
+            .map(|p| is_windows_store_exe_path(&p.to_string_lossy()))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn app_state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+        return Ok(dir.join("app_state.json"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(home) = user_home_dir() {
+            return Ok(home.join(".opentermius").join("app_state.json"));
+        }
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+        Ok(dir.join("app_state.json"))
+    }
+}
+
+fn read_store_from_path(path: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_store_atomic(path: &std::path::Path, map: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create app store directory: {}", e))?;
+    }
+
+    let json = serde_json::to_string_pretty(map)
+        .map_err(|e| format!("Failed to serialize app store: {}", e))?;
+
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| "app_state.json.tmp".to_string());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    std::fs::write(&tmp_path, &json)
+        .map_err(|e| format!("Failed to write temporary app store: {}", e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(_rename_err) = std::fs::rename(&tmp_path, path) {
+        std::fs::write(path, &json)
+            .map_err(|e| format!("Failed to write app store: {}", e))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn app_storage_load(
+    app: AppHandle,
+    store: State<'_, AppStoreState>,
+) -> Result<HashMap<String, String>, String> {
+    let path = app_state_file_path(&app)?;
+    let _guard = store
+        .lock
+        .lock()
+        .map_err(|_| "App store lock poisoned".to_string())?;
+    Ok(read_store_from_path(&path))
+}
+
+#[tauri::command]
+fn app_storage_set(
+    app: AppHandle,
+    store: State<'_, AppStoreState>,
+    entries: HashMap<String, String>,
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let path = app_state_file_path(&app)?;
+    let _guard = store
+        .lock
+        .lock()
+        .map_err(|_| "App store lock poisoned".to_string())?;
+    let mut map = read_store_from_path(&path);
+    map.extend(entries);
+    write_store_atomic(&path, &map)
+}
+
+#[tauri::command]
+fn app_storage_remove(
+    app: AppHandle,
+    store: State<'_, AppStoreState>,
+    keys: Vec<String>,
+) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let path = app_state_file_path(&app)?;
+    let _guard = store
+        .lock
+        .lock()
+        .map_err(|_| "App store lock poisoned".to_string())?;
+    let mut map = read_store_from_path(&path);
+    for key in keys {
+        map.remove(&key);
+    }
+    write_store_atomic(&path, &map)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -1986,6 +2131,7 @@ pub fn run() {
         .manage(TerminalState::default())
         .manage(SftpPoolState::default())
         .manage(TunnelState::default())
+        .manage(AppStoreState::default())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
@@ -2021,7 +2167,11 @@ pub fn run() {
             local_fs_delete,
             local_fs_rename,
             local_fs_read_bytes,
-            local_fs_write_bytes
+            local_fs_write_bytes,
+            app_storage_load,
+            app_storage_set,
+            app_storage_remove,
+            is_store_package
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -2206,5 +2356,47 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].port_name, "/dev/cu.usbserial-1410");
         assert_eq!(filtered[1].port_name, "/dev/cu.Bluetooth-Incoming-Port");
+    }
+
+    #[test]
+    fn app_store_atomic_roundtrip_and_remove() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let test_dir = std::env::temp_dir().join(format!("opentermius_store_test_{}_{}", std::process::id(), nanos));
+        let store_path = test_dir.join("app_state.json");
+
+        assert!(read_store_from_path(&store_path).is_empty());
+
+        let mut data = HashMap::new();
+        data.insert("opentermius_mode".to_string(), "standalone".to_string());
+        data.insert("opentermius_local_vaults".to_string(), "[{\"id\":\"v1\"}]".to_string());
+        write_store_atomic(&store_path, &data).expect("initial write");
+
+        let mut reloaded = read_store_from_path(&store_path);
+        assert_eq!(reloaded.get("opentermius_mode").map(String::as_str), Some("standalone"));
+        assert_eq!(reloaded.get("opentermius_local_vaults").map(String::as_str), Some("[{\"id\":\"v1\"}]"));
+
+        reloaded.insert("opentermius_last_email".to_string(), "admin@example.com".to_string());
+        reloaded.remove("opentermius_mode");
+        write_store_atomic(&store_path, &reloaded).expect("merge and remove write");
+
+        let final_map = read_store_from_path(&store_path);
+        assert!(!final_map.contains_key("opentermius_mode"));
+        assert_eq!(final_map.get("opentermius_last_email").map(String::as_str), Some("admin@example.com"));
+        assert_eq!(final_map.get("opentermius_local_vaults").map(String::as_str), Some("[{\"id\":\"v1\"}]"));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn windows_store_exe_path_detection() {
+        assert!(is_windows_store_exe_path(
+            r"C:\Program Files\WindowsApps\OpenFoundation.OpenTermius_0.8.0.0_x64__abc\app.exe"
+        ));
+        assert!(!is_windows_store_exe_path(
+            r"C:\Users\alice\AppData\Local\opentermius\app.exe"
+        ));
     }
 }

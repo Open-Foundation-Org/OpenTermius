@@ -1,4 +1,5 @@
 // OpenTermius Production API Client & Transport Layer
+import { nativeStore } from '../storage/nativeStore';
 
 export interface AuthResponse {
   user: {
@@ -156,16 +157,21 @@ class ApiClient {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      this.token = localStorage.getItem('opentermius_jwt_token');
-      this.refreshToken = localStorage.getItem('opentermius_refresh_token');
-      this.apiBase = localStorage.getItem('opentermius_api_base') || 'http://localhost:8080/api/v1';
-      this.standalone = localStorage.getItem('opentermius_mode') === 'standalone';
+      this.reloadFromStorage();
       window.addEventListener('online', () => {
         if (!this.standalone && this.token) {
           void this.flushSyncQueue();
         }
       });
     }
+  }
+
+  reloadFromStorage() {
+    if (typeof window === 'undefined') return;
+    this.token = nativeStore.getItem('opentermius_jwt_token');
+    this.refreshToken = nativeStore.getItem('opentermius_refresh_token');
+    this.apiBase = nativeStore.getItem('opentermius_api_base') || 'http://localhost:8080/api/v1';
+    this.standalone = nativeStore.getItem('opentermius_mode') === 'standalone';
   }
 
   onSyncComplete(cb: (syncedCount: number) => void): () => void {
@@ -190,7 +196,7 @@ class ApiClient {
   private readJson<T>(key: string, fallback: T): T {
     if (typeof window === 'undefined') return fallback;
     try {
-      const raw = localStorage.getItem(key);
+      const raw = nativeStore.getItem(key);
       return raw ? (JSON.parse(raw) as T) : fallback;
     } catch {
       return fallback;
@@ -199,7 +205,7 @@ class ApiClient {
 
   private writeJson(key: string, value: unknown) {
     if (typeof window === 'undefined') return;
-    localStorage.setItem(key, JSON.stringify(value));
+    nativeStore.setItemSync(key, JSON.stringify(value));
   }
 
   private readSyncQueue(): SyncQueueOp[] {
@@ -372,9 +378,9 @@ class ApiClient {
         }
       }
       if (remainingLocal.length === 0) {
-        localStorage.removeItem(`opentermius_local_items_${entry.vaultId}`);
+        await nativeStore.removeItem(`opentermius_local_items_${entry.vaultId}`);
       } else {
-        this.writeJson(`opentermius_local_items_${entry.vaultId}`, remainingLocal);
+        await nativeStore.setItem(`opentermius_local_items_${entry.vaultId}`, JSON.stringify(remainingLocal));
       }
     }
 
@@ -384,7 +390,7 @@ class ApiClient {
   setGateway(apiBase: string) {
     this.apiBase = apiBase.replace(/\/+$/, '');
     if (typeof window !== 'undefined') {
-      localStorage.setItem('opentermius_api_base', this.apiBase);
+      nativeStore.setItemSync('opentermius_api_base', this.apiBase);
     }
   }
 
@@ -403,13 +409,13 @@ class ApiClient {
     return cached.find((v) => v.id === vaultId)?.encrypted_key;
   }
 
-  setStandalone(enabled: boolean) {
+  async setStandalone(enabled: boolean): Promise<void> {
     this.standalone = enabled;
     if (typeof window !== 'undefined') {
       if (enabled) {
-        localStorage.setItem('opentermius_mode', 'standalone');
+        await nativeStore.setItem('opentermius_mode', 'standalone');
       } else {
-        localStorage.removeItem('opentermius_mode');
+        await nativeStore.removeItem('opentermius_mode');
       }
     }
   }
@@ -417,15 +423,15 @@ class ApiClient {
   setToken(token: string, refreshToken?: string) {
     this.token = token;
     if (typeof window !== 'undefined') {
-      localStorage.setItem('opentermius_jwt_token', token);
+      nativeStore.setItemSync('opentermius_jwt_token', token);
     }
     if (refreshToken !== undefined) {
       this.refreshToken = refreshToken || null;
       if (typeof window !== 'undefined') {
         if (refreshToken) {
-          localStorage.setItem('opentermius_refresh_token', refreshToken);
+          nativeStore.setItemSync('opentermius_refresh_token', refreshToken);
         } else {
-          localStorage.removeItem('opentermius_refresh_token');
+          nativeStore.removeItemSync('opentermius_refresh_token');
         }
       }
     }
@@ -440,9 +446,9 @@ class ApiClient {
     this.refreshToken = null;
     this.standalone = false;
     if (typeof window !== 'undefined') {
-      localStorage.removeItem('opentermius_jwt_token');
-      localStorage.removeItem('opentermius_refresh_token');
-      localStorage.removeItem('opentermius_mode');
+      nativeStore.removeItemSync('opentermius_jwt_token');
+      nativeStore.removeItemSync('opentermius_refresh_token');
+      nativeStore.removeItemSync('opentermius_mode');
     }
   }
 
@@ -533,7 +539,7 @@ class ApiClient {
       body: JSON.stringify({ email, password })
     });
     this.setToken(res.token, res.refresh_token);
-    this.setStandalone(false);
+    await this.setStandalone(false);
     this.writeJson(GW_USER_CACHE_KEY, res.user);
     return res;
   }
@@ -563,10 +569,13 @@ class ApiClient {
   // Vault Endpoints
   async getVaults(): Promise<ApiVault[]> {
     if (this.standalone) {
-      const raw = localStorage.getItem('opentermius_local_vaults');
+      const raw = nativeStore.getItem('opentermius_local_vaults');
       if (raw) {
         try {
-          return JSON.parse(raw);
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed;
+          }
         } catch {}
       }
       const localKeyBytes = new Uint8Array(32);
@@ -581,7 +590,7 @@ class ApiClient {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
-      localStorage.setItem('opentermius_local_vaults', JSON.stringify([initialVault]));
+      await nativeStore.setItem('opentermius_local_vaults', JSON.stringify([initialVault]));
       return [initialVault];
     }
     try {
@@ -612,7 +621,7 @@ class ApiClient {
         updated_at: new Date().toISOString()
       };
       vaults.push(newVault);
-      localStorage.setItem('opentermius_local_vaults', JSON.stringify(vaults));
+      await nativeStore.setItem('opentermius_local_vaults', JSON.stringify(vaults));
       return newVault;
     }
     return this.request<ApiVault>('/vaults', {
@@ -623,11 +632,12 @@ class ApiClient {
 
   async getVaultItems(vaultId: string, kind?: string): Promise<ApiVaultItem[]> {
     if (this.standalone) {
-      const raw = localStorage.getItem(`opentermius_local_items_${vaultId}`);
+      const raw = nativeStore.getItem(`opentermius_local_items_${vaultId}`);
       let items: ApiVaultItem[] = [];
       if (raw) {
         try {
-          items = JSON.parse(raw);
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) items = parsed;
         } catch {}
       }
       if (kind) {
@@ -673,7 +683,7 @@ class ApiClient {
         updated_at: new Date().toISOString()
       };
       items.unshift(created);
-      localStorage.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(items));
+      await nativeStore.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(items));
       return created;
     }
     try {
@@ -726,7 +736,7 @@ class ApiClient {
           version: items[idx].version + 1,
           updated_at: new Date().toISOString()
         };
-        localStorage.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(items));
+        await nativeStore.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(items));
         return items[idx];
       }
     }
@@ -780,7 +790,7 @@ class ApiClient {
     if (this.standalone) {
       const items = await this.getVaultItems(vaultId);
       const filtered = items.filter((i) => i.id !== itemId);
-      localStorage.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(filtered));
+      await nativeStore.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(filtered));
       return { status: 'deleted' };
     }
     try {
@@ -806,10 +816,10 @@ class ApiClient {
       const itemToMove = sourceItems.find((i) => i.id === itemId);
       if (itemToMove) {
         const updatedSource = sourceItems.filter((i) => i.id !== itemId);
-        localStorage.setItem(`opentermius_local_items_${sourceVaultId}`, JSON.stringify(updatedSource));
+        await nativeStore.setItem(`opentermius_local_items_${sourceVaultId}`, JSON.stringify(updatedSource));
         itemToMove.vault_id = targetVaultId;
         targetItems.unshift(itemToMove);
-        localStorage.setItem(`opentermius_local_items_${targetVaultId}`, JSON.stringify(targetItems));
+        await nativeStore.setItem(`opentermius_local_items_${targetVaultId}`, JSON.stringify(targetItems));
       }
       return { status: 'moved' };
     }
@@ -881,10 +891,10 @@ class ApiClient {
   // Presence & Remote Collaboration Relay (Zero-SSH Blind Relay)
   getDeviceId(): string {
     if (typeof window === 'undefined') return 'server';
-    let id = localStorage.getItem('opentermius_device_id');
+    let id = nativeStore.getItem('opentermius_device_id');
     if (!id) {
       id = crypto.randomUUID();
-      localStorage.setItem('opentermius_device_id', id);
+      nativeStore.setItemSync('opentermius_device_id', id);
     }
     return id;
   }

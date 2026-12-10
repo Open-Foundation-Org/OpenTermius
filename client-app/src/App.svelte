@@ -26,6 +26,7 @@
     type RemoteRequest
   } from './lib/api/client';
   import { encryptVaultPayload, decryptVaultPayload } from './lib/crypto/vault';
+  import { nativeStore } from './lib/storage/nativeStore';
   import {
     Plus,
     Search,
@@ -290,7 +291,7 @@
 
   // Auth State
   let isAuthenticated = $state(api.isStandalone() || Boolean(api.getToken()));
-  let authEmail = $state(typeof window !== 'undefined' ? localStorage.getItem('opentermius_last_email') || '' : '');
+  let authEmail = $state(typeof window !== 'undefined' ? nativeStore.getItem('opentermius_last_email') || '' : '');
   let authPassword = $state('');
   let authError = $state<string | null>(null);
   let isAuthLoading = $state(false);
@@ -551,7 +552,7 @@
       api.setGateway(gatewayApiUrl.trim());
       await api.login(authEmail, authPassword);
       if (typeof window !== 'undefined' && authEmail.trim()) {
-        localStorage.setItem('opentermius_last_email', authEmail.trim());
+        nativeStore.setItemSync('opentermius_last_email', authEmail.trim());
       }
       authPassword = '';
       const migrated = await api.syncStandaloneToGateway();
@@ -571,7 +572,7 @@
     isAuthLoading = true;
     authError = null;
     try {
-      api.setStandalone(true);
+      await api.setStandalone(true);
       isAuthenticated = true;
       await checkAuthAndLoadData();
     } catch (err: unknown) {
@@ -587,8 +588,22 @@
     connectionChoice = 'select';
   }
 
-  async function handleSaveHost(hostData: any) {
-    if (!activeVault) return;
+  async function handleSaveHost(hostData: any): Promise<boolean> {
+    if (!activeVault) {
+      try {
+        const recovered = await api.getVaults();
+        if (recovered.length > 0) {
+          vaults = recovered;
+          activeVault = recovered[0];
+        }
+      } catch {
+        // handled below
+      }
+    }
+    if (!activeVault) {
+      toast.error('No active vault found. Try restarting or re-selecting Standalone/Gateway mode.');
+      return false;
+    }
 
     try {
       // Encrypt host connection payload client-side before sending to backend
@@ -646,8 +661,10 @@
         editingHost = null;
       }
       loadState = 'success';
+      return true;
     } catch (err: unknown) {
       toast.error(err, 'Failed to save host to database');
+      return false;
     }
   }
 
@@ -1071,7 +1088,7 @@
     (window as any).AndroidClipboard?.setKeepAliveSessions?.(count);
   });
 
-  const APP_VERSION = '0.8.0';
+  const APP_VERSION = '0.8.1';
   type DesktopUpdate = Awaited<ReturnType<typeof import('@tauri-apps/plugin-updater').check>>;
   let availableUpdate = $state<DesktopUpdate | null>(null);
   let releaseFallback = $state<{ version: string; url: string } | null>(null);
@@ -1094,6 +1111,18 @@
     isCheckingUpdate = true;
     try {
       if ((window as any).__TAURI_INTERNALS__) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const isStorePkg = await invoke<boolean>('is_store_package');
+          if (isStorePkg) {
+            if (manual) {
+              toast.info('Updates are managed automatically by Microsoft Store.');
+            }
+            return;
+          }
+        } catch {
+          // Continue normal update check if helper unavailable
+        }
         try {
           const { check } = await import('@tauri-apps/plugin-updater');
           const update = await check();

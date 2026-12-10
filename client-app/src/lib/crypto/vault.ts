@@ -1,4 +1,5 @@
 // OpenTermius Client-Side WebCrypto E2EE Adapter (AES-256-GCM + PBKDF2)
+import { nativeStore } from '../storage/nativeStore';
 
 const KEY_PROMISE_CACHE = new Map<string, Promise<CryptoKey>>();
 const FALLBACK_SECRET_KEY = 'opentermius-e2ee-default-vault-secret';
@@ -13,16 +14,16 @@ export function generateRandomVaultKey(): string {
 
 export function getMasterPassphrase(): string {
   if (typeof window === 'undefined') return '';
-  return localStorage.getItem(MASTER_PASSPHRASE_STORAGE_KEY)?.trim() || '';
+  return nativeStore.getItem(MASTER_PASSPHRASE_STORAGE_KEY)?.trim() || '';
 }
 
 export function setMasterPassphrase(passphrase: string): void {
   if (typeof window === 'undefined') return;
   const trimmed = passphrase.trim();
   if (trimmed) {
-    localStorage.setItem(MASTER_PASSPHRASE_STORAGE_KEY, trimmed);
+    nativeStore.setItemSync(MASTER_PASSPHRASE_STORAGE_KEY, trimmed);
   } else {
-    localStorage.removeItem(MASTER_PASSPHRASE_STORAGE_KEY);
+    nativeStore.removeItemSync(MASTER_PASSPHRASE_STORAGE_KEY);
   }
   KEY_PROMISE_CACHE.clear();
 }
