@@ -1,5 +1,5 @@
 (function () {
-  const DEFAULT_VERSION = '0.8.0';
+  const DEFAULT_VERSION = '0.8.1';
   const REPO = 'Open-Foundation-Org/OpenTermius';
   const MS_STORE_URL = 'https://apps.microsoft.com/store/detail/9NWD5QF1C876?cid=DevShareMCLPCS';
   const RELEASE_BASE = `https://github.com/${REPO}/releases/download/v${DEFAULT_VERSION}`;
