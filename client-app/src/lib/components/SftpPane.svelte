@@ -129,6 +129,8 @@
     };
   }
 
+  let dirLoadSeq = 0;
+
   export async function loadDirectory(targetPath: string = '') {
     if (!targetId) {
       loadState = 'idle';
@@ -136,6 +138,7 @@
       return;
     }
 
+    const mySeq = ++dirLoadSeq;
     loadState = 'loading';
     errorMessage = null;
     onSelectionChange([]);
@@ -150,18 +153,20 @@
       } else {
         const config = getHostConfig();
         if (!config) {
-          loadState = 'idle';
+          if (mySeq === dirLoadSeq) loadState = 'idle';
           return;
         }
         res = await api.sftpList(config, targetPath);
       }
 
+      if (mySeq !== dirLoadSeq) return;
       onPathChange(res.path);
       pathInputValue = res.path;
       items = res.items || [];
       onItemsLoaded?.(items);
       loadState = items.length === 0 ? 'empty' : 'success';
     } catch (err: unknown) {
+      if (mySeq !== dirLoadSeq) return;
       const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
       const prompt = toast.confirmHostKey(rawMsg);
       if (prompt) {

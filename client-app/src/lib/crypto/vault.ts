@@ -17,6 +17,10 @@ export function getMasterPassphrase(): string {
   return nativeStore.getItem(MASTER_PASSPHRASE_STORAGE_KEY)?.trim() || '';
 }
 
+export function clearCryptoKeyCache(): void {
+  KEY_PROMISE_CACHE.clear();
+}
+
 export function setMasterPassphrase(passphrase: string): void {
   if (typeof window === 'undefined') return;
   const trimmed = passphrase.trim();
@@ -54,7 +58,7 @@ export async function deriveKeyFromPassword(password: string, salt: Uint8Array):
     },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
-    true,
+    false,
     ['encrypt', 'decrypt']
   );
 }
@@ -124,14 +128,10 @@ export async function encryptVaultPayload(
   vaultSecret?: string
 ): Promise<{ ciphertext: string; nonce: string }> {
   const key = await getCachedVaultKey(vaultSecret);
-  if (key) {
-    return encryptVaultItem(payload, key);
+  if (!key) {
+    throw new Error('WebCrypto (AES-256-GCM) is unavailable in this environment. Use HTTPS or the native app.');
   }
-  // Fallback only if WebCrypto subtle is unavailable (non-secure HTTP LAN dev)
-  return {
-    ciphertext: btoa(JSON.stringify(payload)),
-    nonce: btoa(crypto.randomUUID().slice(0, 12))
-  };
+  return encryptVaultItem(payload, key);
 }
 
 export async function decryptVaultPayload<T>(
@@ -184,7 +184,9 @@ export async function encryptRelayFrame(
 ): Promise<Uint8Array> {
   // Always use the shared team vault secret (without device-local master passphrase) so teammates can decrypt
   const key = await getCachedVaultKey(vaultSecret, false);
-  if (!key) return plainBytes;
+  if (!key) {
+    throw new Error('WebCrypto (AES-256-GCM) is unavailable; refusing to send unencrypted relay frame.');
+  }
 
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
   const encryptedBuffer = await window.crypto.subtle.encrypt(
@@ -210,11 +212,12 @@ export async function decryptRelayFrame(
     frameBytes[0] !== E2EE_FRAME_MAGIC_0 ||
     frameBytes[1] !== E2EE_FRAME_MAGIC_1
   ) {
-    return frameBytes;
+    // Drop untrusted plaintext/untagged frames instead of rendering unencrypted data
+    return new Uint8Array(0);
   }
 
   const key = await getCachedVaultKey(vaultSecret, false);
-  if (!key) return frameBytes;
+  if (!key) return new Uint8Array(0);
 
   const iv = frameBytes.subarray(2, 14);
   const cipherBytes = frameBytes.subarray(14);
@@ -246,11 +249,12 @@ export async function decryptRelayFrame(
 }
 
 function bufferToBase64(buffer: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < buffer.byteLength; i++) {
-    binary += String.fromCharCode(buffer[i]);
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < buffer.byteLength; i += CHUNK) {
+    parts.push(String.fromCharCode.apply(null, Array.from(buffer.subarray(i, i + CHUNK))));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 function base64ToBuffer(base64: string): Uint8Array {

@@ -35,6 +35,7 @@ class PlatformStore {
   });
 
   isMobile = $derived(this.layoutMode === 'mobile');
+  isPhone = $derived(this.isMobile);
   isTablet = $derived(this.layoutMode === 'tablet');
   isDesktop = $derived(this.layoutMode === 'desktop');
   isHandheld = $derived(this.layoutMode === 'mobile' || this.layoutMode === 'tablet');

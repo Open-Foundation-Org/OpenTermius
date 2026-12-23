@@ -260,12 +260,7 @@
   }
 
   $effect(() => {
-    if (activeVaultId) {
-      loadData();
-    }
-  });
-
-  onMount(() => {
+    void activeVaultId;
     loadData();
   });
 </script>

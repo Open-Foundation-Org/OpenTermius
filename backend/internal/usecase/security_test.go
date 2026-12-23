@@ -133,6 +133,10 @@ func TestSecurityPresenceIsolationAndRelayHostOwnership(t *testing.T) {
 	if _, ok := presence.ValidateRelayJoin("sess-alice-secret", bobID, "host", ""); ok {
 		t.Fatalf("expected Bob role=host hijack to be rejected")
 	}
+	// 2b. Unclaimed sessionID must NOT be pre-claimable as role=host
+	if _, ok := presence.ValidateRelayJoin("sess-unclaimed-xyz", bobID, "host", ""); ok {
+		t.Fatalf("expected unclaimed sessionID role=host pre-claim to be rejected")
+	}
 	if mode, ok := presence.ValidateRelayJoin("sess-alice-secret", aliceID, "host", ""); !ok || mode != "host" {
 		t.Fatalf("expected Alice role=host to succeed, got ok=%v mode=%q", ok, mode)
 	}
@@ -168,12 +172,20 @@ func TestSecurityTeamVaultRBACAndAuthBounds(t *testing.T) {
 
 	vaultUC := NewVaultUseCase(vaults, users)
 
-	// Member cannot delete or move Team Vault items
+	// Member cannot delete, move, or update Team Vault items
 	if err := vaultUC.DeleteItem(ctx, memberID, teamVaultID, uuid.New()); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when member deletes team item, got %v", err)
 	}
 	if err := vaultUC.MoveItem(ctx, memberID, teamVaultID, personalVaultID, uuid.New()); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when member moves team item, got %v", err)
+	}
+	if _, err := vaultUC.UpdateItem(ctx, memberID, teamVaultID, uuid.New(), "lbl", "ct", "n"); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when member updates team item, got %v", err)
+	}
+
+	// Admin cannot demote existing vault owner via InviteMember
+	if _, err := vaultUC.InviteMember(ctx, adminID, teamVaultID, "owner@example.com", domain.VaultRoleMember); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when admin attempts to demote owner, got %v", err)
 	}
 
 	// Admin cannot escalate someone to owner or pass invalid role

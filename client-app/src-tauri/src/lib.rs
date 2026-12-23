@@ -17,9 +17,69 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch};
 
 static KNOWN_HOSTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static PENDING_HOST_KEYS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static SESSION_GEN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_session_gen() -> u64 {
+    SESSION_GEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Default)]
+pub struct PendingKbdAuthState {
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SshProgressPayload {
+    pub step: String,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct KbdPromptItem {
+    pub text: String,
+    pub echo: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct KbdInteractivePayload {
+    pub prompt_id: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<KbdPromptItem>,
+}
+
+fn emit_ssh_progress(app: &Option<&AppHandle>, session_id: Option<&str>, step: &str, message: impl Into<String>) {
+    if let (Some(app_handle), Some(sid)) = (app, session_id) {
+        let _ = app_handle.emit(
+            &format!("ssh-connect-progress:{}", sid),
+            SshProgressPayload {
+                step: step.to_string(),
+                message: message.into(),
+            },
+        );
+    }
+}
+
+#[tauri::command]
+async fn ssh_kbd_interactive_respond(
+    state: State<'_, PendingKbdAuthState>,
+    prompt_id: String,
+    answers: Option<Vec<String>>,
+) -> Result<(), String> {
+    let tx = state
+        .pending
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&prompt_id));
+    if let Some(sender) = tx {
+        let _ = sender.send(answers);
+    }
+    Ok(())
+}
 
 fn pending_host_keys_map() -> &'static Mutex<HashMap<String, String>> {
     PENDING_HOST_KEYS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -217,6 +277,11 @@ async fn ssh_trust_host_key(
     Ok(())
 }
 
+struct SessionEntry {
+    generation: u64,
+    handle: SessionHandle,
+}
+
 enum SessionHandle {
     LocalPty {
         writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -226,6 +291,7 @@ enum SessionHandle {
     RemoteSsh {
         write_half: Arc<tokio::sync::Mutex<ChannelWriteHalf<client::Msg>>>,
         session: Arc<tokio::sync::Mutex<client::Handle<SshClientHandler>>>,
+        jump_session: Option<Arc<tokio::sync::Mutex<client::Handle<SshClientHandler>>>>,
     },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     SerialPort {
@@ -237,7 +303,18 @@ enum SessionHandle {
 
 #[derive(Default)]
 pub struct TerminalState {
-    sessions: Arc<tokio::sync::Mutex<HashMap<String, SessionHandle>>>,
+    sessions: Arc<tokio::sync::Mutex<HashMap<String, SessionEntry>>>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct JumpHostConfig {
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub passphrase: Option<String>,
+    pub use_ssh_agent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +327,8 @@ pub struct TerminalOpenConfig {
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub passphrase: Option<String>,
+    pub use_ssh_agent: Option<bool>,
+    pub jump_host: Option<JumpHostConfig>,
     pub serial_port: Option<String>,
     pub baud_rate: Option<u32>,
     pub data_bits: Option<u8>,
@@ -505,15 +584,34 @@ fn build_ssh_client_config(legacy: bool) -> Arc<client::Config> {
     }
 }
 
+fn classify_ssh_connect_error(host: &str, port: u16, err_str: &str) -> String {
+    let lower = err_str.to_lowercase();
+    if lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("dns")
+    {
+        return format!("SSH_DNS_ERROR: Could not resolve hostname '{}': {}", host, err_str);
+    }
+    if lower.contains("connection refused") || lower.contains("os error 61") || lower.contains("os error 111") {
+        return format!("SSH_CONNECTION_REFUSED: Connection refused by {}:{} ({})", host, port, err_str);
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return format!("SSH_TIMEOUT: Connection timed out to {}:{} ({})", host, port, err_str);
+    }
+    if lower.contains("no route to host") || lower.contains("hostunreachable") || lower.contains("os error 65") || lower.contains("network is unreachable") {
+        return format!("SSH_HOST_UNREACHABLE: Host {}:{} is unreachable ({})", host, port, err_str);
+    }
+    format!("SSH connection failed to {}:{}: {}", host, port, err_str)
+}
+
 fn should_retry_with_legacy(err: &russh::Error) -> bool {
     matches!(
         err,
         russh::Error::NoCommonAlgo { .. }
             | russh::Error::Kex
             | russh::Error::KexInit
-            | russh::Error::Disconnect
-            | russh::Error::HUP
-            | russh::Error::Inconsistent
     )
 }
 
@@ -571,14 +669,11 @@ where
                 #[cfg(target_os = "macos")]
                 if is_route_or_arp {
                     return Err(ConnectAttemptError::Fatal(format!(
-                        "SSH connection failed to {}:{}: {} (On macOS: check System Settings → Privacy & Security → Local Network → toggle OpenTermius OFF then ON)",
+                        "SSH_HOST_UNREACHABLE: SSH connection failed to {}:{}: {} (On macOS: check System Settings → Privacy & Security → Local Network → toggle OpenTermius OFF then ON)",
                         clean_host, actual_port, err_str
                     )));
                 }
-                let msg = format!(
-                    "SSH connection failed to {}:{}: {}",
-                    clean_host, actual_port, err_str
-                );
+                let msg = classify_ssh_connect_error(clean_host, actual_port, &err_str);
                 if should_retry_with_legacy(&e) {
                     return Err(ConnectAttemptError::RetryableHandshake(msg));
                 }
@@ -586,7 +681,7 @@ where
             }
             Err(_) => {
                 return Err(ConnectAttemptError::Fatal(format!(
-                    "Connection timed out to {}:{}",
+                    "SSH_TIMEOUT: Connection timed out to {}:{}",
                     clean_host, actual_port
                 )));
             }
@@ -642,6 +737,76 @@ where
     }
 }
 
+#[derive(Clone, Default)]
+struct SshAuthContext<'a> {
+    app: Option<&'a AppHandle>,
+    session_id: Option<&'a str>,
+    kbd_state: Option<&'a PendingKbdAuthState>,
+    use_ssh_agent: bool,
+    jump_host: Option<&'a JumpHostConfig>,
+}
+
+#[cfg(unix)]
+async fn try_ssh_agent_auth(
+    session: &mut client::Handle<SshClientHandler>,
+    user: &str,
+) -> Result<bool, String> {
+    use russh::keys::agent::client::AgentClient;
+    use russh::keys::agent::AgentIdentity;
+
+    let Ok(sock_path) = std::env::var("SSH_AUTH_SOCK") else {
+        return Ok(false);
+    };
+    if sock_path.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let mut agent = match AgentClient::connect_uds(&sock_path).await {
+        Ok(a) => a,
+        Err(_) => return Ok(false),
+    };
+    let identities = match agent.request_identities().await {
+        Ok(ids) => ids,
+        Err(_) => return Ok(false),
+    };
+    let best_hash = session
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+
+    for identity in identities {
+        let pub_key = match identity {
+            AgentIdentity::PublicKey { key, .. } => key,
+            AgentIdentity::Certificate { certificate, .. } => {
+                ssh_key::PublicKey::from(certificate.public_key().clone())
+            }
+        };
+        let hash_alg = match pub_key.algorithm() {
+            ssh_key::Algorithm::Rsa { .. } => best_hash,
+            _ => None,
+        };
+        if let Ok(res) = session
+            .authenticate_publickey_with(user, pub_key, hash_alg, &mut agent)
+            .await
+        {
+            if res.success() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+async fn try_ssh_agent_auth(
+    _session: &mut client::Handle<SshClientHandler>,
+    _user: &str,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
 async fn establish_ssh_session(
     host: &str,
     port: u16,
@@ -650,15 +815,113 @@ async fn establish_ssh_session(
     private_key: Option<&str>,
     passphrase: Option<&str>,
 ) -> Result<(client::Handle<SshClientHandler>, bool), String> {
+    let (session, used_legacy, _jump) = establish_ssh_session_with_ctx(
+        host,
+        port,
+        username,
+        password,
+        private_key,
+        passphrase,
+        SshAuthContext::default(),
+    )
+    .await?;
+    Ok((session, used_legacy))
+}
+
+async fn establish_ssh_session_with_ctx(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: Option<&str>,
+    private_key: Option<&str>,
+    passphrase: Option<&str>,
+    ctx: SshAuthContext<'_>,
+) -> Result<(client::Handle<SshClientHandler>, bool, Option<client::Handle<SshClientHandler>>), String> {
     let (clean_host, actual_port) = normalize_host_port(host, port);
     let host_port = format!("{}:{}", clean_host, actual_port);
 
-    let (mut session, used_legacy) =
-        connect_ssh_with_fallback(&clean_host, actual_port, |key_status| SshClientHandler {
+    let (mut session, used_legacy, jump_keepalive) = if let Some(jump) = ctx.jump_host {
+        emit_ssh_progress(
+            &ctx.app,
+            ctx.session_id,
+            "connecting",
+            format!("Jumping via bastion {}...", jump.host.trim()),
+        );
+        let jump_ctx = SshAuthContext {
+            app: ctx.app,
+            session_id: ctx.session_id,
+            kbd_state: ctx.kbd_state,
+            use_ssh_agent: jump.use_ssh_agent.unwrap_or(false),
+            jump_host: None,
+        };
+        let (jump_session, _, _) = Box::pin(establish_ssh_session_with_ctx(
+            jump.host.trim(),
+            jump.port.unwrap_or(22),
+            jump.username.as_deref().unwrap_or("root"),
+            jump.password.as_deref(),
+            jump.private_key.as_deref(),
+            jump.passphrase.as_deref(),
+            jump_ctx,
+        ))
+        .await
+        .map_err(|e| format!("Bastion ({}): {}", jump.host.trim(), e))?;
+
+        let channel = tokio::time::timeout(
+            Duration::from_secs(15),
+            jump_session.channel_open_direct_tcpip(&clean_host, actual_port as u32, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| format!("SSH_TIMEOUT: Bastion tunnel timed out to {}:{}", clean_host, actual_port))?
+        .map_err(|e| format!("SSH_HOST_UNREACHABLE: Bastion failed to reach {}:{}: {}", clean_host, actual_port, e))?;
+
+        emit_ssh_progress(
+            &ctx.app,
+            ctx.session_id,
+            "handshake",
+            format!("Negotiating SSH handshake with {}:{} via bastion...", clean_host, actual_port),
+        );
+        let key_status = Arc::new(Mutex::new(None));
+        let handler = SshClientHandler {
+            host_port: host_port.clone(),
+            key_status: key_status.clone(),
+        };
+        let s = tokio::time::timeout(
+            Duration::from_secs(15),
+            client::connect_stream(build_ssh_client_config(false), channel.into_stream(), handler),
+        )
+        .await
+        .map_err(|_| format!("SSH_TIMEOUT: SSH handshake via bastion timed out to {}:{}", clean_host, actual_port))?
+        .map_err(|e| {
+            if let Ok(guard) = key_status.lock() {
+                if let Some((kind, algo, fp)) = guard.as_ref() {
+                    return format!("{}|{}|{}|{}|{}", kind, clean_host, actual_port, algo, fp);
+                }
+            }
+            classify_ssh_connect_error(&clean_host, actual_port, &e.to_string())
+        })?;
+        (s, false, Some(jump_session))
+    } else {
+        emit_ssh_progress(
+            &ctx.app,
+            ctx.session_id,
+            "connecting",
+            format!("Connecting to {}:{}...", clean_host, actual_port),
+        );
+        let res = connect_ssh_with_fallback(&clean_host, actual_port, |key_status| SshClientHandler {
             host_port: host_port.clone(),
             key_status: key_status.clone(),
         })
         .await?;
+        if res.1 {
+            emit_ssh_progress(
+                &ctx.app,
+                ctx.session_id,
+                "legacy_fallback",
+                "Connected using SSH-2.0 Legacy compatibility mode (SHA-1 / CBC / 3DES).",
+            );
+        }
+        (res.0, res.1, None)
+    };
 
     let user = if username.trim().is_empty() {
         "root"
@@ -666,61 +929,189 @@ async fn establish_ssh_session(
         username.trim()
     };
 
-    if let Some(key_pem) = private_key.filter(|k| !k.trim().is_empty()) {
+    emit_ssh_progress(
+        &ctx.app,
+        ctx.session_id,
+        "authenticating",
+        format!("Authenticating as '{}'...", user),
+    );
+
+    let mut authenticated = false;
+    let mut attempted_methods: Vec<&'static str> = Vec::new();
+
+    // 1. Optional SSH Agent auth (when enabled or no explicit credentials provided)
+    let has_explicit_key = private_key.map(|k| !k.trim().is_empty()).unwrap_or(false);
+    let has_explicit_pw = password.map(|p| !p.is_empty()).unwrap_or(false);
+    if ctx.use_ssh_agent || (!has_explicit_key && !has_explicit_pw) {
+        attempted_methods.push("agent");
+        if let Ok(true) = tokio::time::timeout(
+            Duration::from_secs(10),
+            try_ssh_agent_auth(&mut session, user),
+        )
+        .await
+        .unwrap_or(Ok(false))
+        {
+            authenticated = true;
+        }
+    }
+
+    // 2. Public Key auth
+    if !authenticated && has_explicit_key {
+        attempted_methods.push("publickey");
+        let key_pem = private_key.unwrap_or("").trim();
         let pass = passphrase.filter(|p| !p.is_empty());
-        let key_pair = decode_secret_key(key_pem.trim(), pass)
-            .map_err(|e| format!("Invalid SSH private key: {}", e))?;
-        let best_hash = session
-            .best_supported_rsa_hash()
+        let key_pair = decode_secret_key(key_pem, pass).map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_lowercase();
+            if lower.contains("encrypted") || lower.contains("passphrase") || lower.contains("decrypt") || lower.contains("cipher") {
+                format!("SSH_PASSPHRASE_REQUIRED: Private key passphrase is missing or incorrect ({})", msg)
+            } else {
+                format!("Invalid SSH private key: {}", msg)
+            }
+        })?;
+        let best_hash = tokio::time::timeout(Duration::from_secs(10), session.best_supported_rsa_hash())
             .await
+            .map_err(|_| "SSH_TIMEOUT: Timed out negotiating RSA hash".to_string())?
             .map_err(|e| format!("Failed to negotiate RSA hash: {}", e))?
             .flatten();
-        let auth_res = session
-            .authenticate_publickey(
+        let auth_res = tokio::time::timeout(
+            Duration::from_secs(15),
+            session.authenticate_publickey(
                 user,
                 PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash),
-            )
-            .await
-            .map_err(|e| format!("Public key authentication error: {}", e))?;
+            ),
+        )
+        .await
+        .map_err(|_| "SSH_TIMEOUT: Public key authentication timed out".to_string())?
+        .map_err(|e| format!("Public key authentication error: {}", e))?;
 
-        if !auth_res.success() {
-            return Err("SSH public key authentication rejected by server".to_string());
+        if auth_res.success() {
+            authenticated = true;
         }
-    } else {
-        let pw = password.unwrap_or("");
-        let auth_res = session
-            .authenticate_password(user, pw)
-            .await
-            .map_err(|e| format!("Password authentication error: {}", e))?;
+    }
 
-        if !auth_res.success() {
-            // Fallback to SSH keyboard-interactive (required by macOS Remote Login, PAM, RHEL, SUSE, etc.)
-            let mut kbd_ok = false;
-            if let Ok(mut resp) = session.authenticate_keyboard_interactive_start(user, None).await {
-                for _ in 0..3 {
-                    match resp {
-                        client::KeyboardInteractiveAuthResponse::Success => {
-                            kbd_ok = true;
-                            break;
-                        }
-                        client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                            let answers = vec![pw.to_string(); prompts.len()];
-                            match session.authenticate_keyboard_interactive_respond(answers).await {
-                                Ok(next) => resp = next,
-                                Err(_) => break,
-                            }
-                        }
-                        client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
+    // 3. Password auth (also acts as fallback when public key is rejected)
+    let pw = password.unwrap_or("");
+    if !authenticated && has_explicit_pw {
+        attempted_methods.push("password");
+        let auth_res = tokio::time::timeout(
+            Duration::from_secs(15),
+            session.authenticate_password(user, pw),
+        )
+        .await
+        .map_err(|_| "SSH_TIMEOUT: Password authentication timed out".to_string())?
+        .map_err(|e| format!("Password authentication error: {}", e))?;
+
+        if auth_res.success() {
+            authenticated = true;
+        }
+    }
+
+    // 4. Keyboard-Interactive (auto-answers single password prompt once; prompts UI for 2FA/OTP/multi-step)
+    if !authenticated {
+        attempted_methods.push("keyboard-interactive");
+        let start = tokio::time::timeout(
+            Duration::from_secs(15),
+            session.authenticate_keyboard_interactive_start(user, None),
+        )
+        .await;
+        if let Ok(Ok(mut resp)) = start {
+            let mut auto_pw_used = false;
+            for _ in 0..5 {
+                match resp {
+                    client::KeyboardInteractiveAuthResponse::Success => {
+                        authenticated = true;
+                        break;
                     }
+                    client::KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
+                        let is_single_pw = prompts.len() == 1
+                            && has_explicit_pw
+                            && !auto_pw_used
+                            && prompts[0].prompt.to_lowercase().contains("password");
+
+                        let answers = if is_single_pw {
+                            auto_pw_used = true;
+                            vec![pw.to_string()]
+                        } else if let (Some(app_handle), Some(sid), Some(kbd_state)) = (ctx.app, ctx.session_id, ctx.kbd_state) {
+                            let prompt_id = format!("{}-{}", sid, next_session_gen());
+                            let (tx, rx) = oneshot::channel::<Option<Vec<String>>>();
+                            if let Ok(mut pending) = kbd_state.pending.lock() {
+                                pending.insert(prompt_id.clone(), tx);
+                            }
+                            let payload = KbdInteractivePayload {
+                                prompt_id: prompt_id.clone(),
+                                name,
+                                instructions,
+                                prompts: prompts
+                                    .iter()
+                                    .map(|p| KbdPromptItem {
+                                        text: p.prompt.clone(),
+                                        echo: p.echo,
+                                    })
+                                    .collect(),
+                            };
+                            let _ = app_handle.emit(&format!("ssh-kbd-interactive:{}", sid), payload);
+                            match tokio::time::timeout(Duration::from_secs(120), rx).await {
+                                Ok(Ok(Some(ans))) => ans,
+                                _ => {
+                                    if let Ok(mut pending) = kbd_state.pending.lock() {
+                                        pending.remove(&prompt_id);
+                                    }
+                                    return Err("SSH_AUTH_FAILED: Interactive authentication cancelled or timed out".to_string());
+                                }
+                            }
+                        } else if has_explicit_pw && !auto_pw_used {
+                            auto_pw_used = true;
+                            vec![pw.to_string(); prompts.len()]
+                        } else {
+                            break;
+                        };
+
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            session.authenticate_keyboard_interactive_respond(answers),
+                        )
+                        .await
+                        {
+                            Ok(Ok(next)) => resp = next,
+                            _ => break,
+                        }
+                    }
+                    client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
                 }
-            }
-            if !kbd_ok {
-                return Err("SSH password authentication rejected (invalid username or password)".to_string());
             }
         }
     }
 
-    Ok((session, used_legacy))
+    if !authenticated {
+        return Err(format!(
+            "SSH_AUTH_FAILED: Authentication rejected for user '{}' (tried: {})",
+            user,
+            attempted_methods.join(", ")
+        ));
+    }
+
+    Ok((session, used_legacy, jump_keepalive))
+}
+
+#[cfg(target_os = "macos")]
+fn is_safe_ssh_arg(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && !val.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[cfg(target_os = "macos")]
+fn sanitize_session_filename(session_id: &str) -> String {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "session".to_string()
+    } else {
+        clean
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -731,7 +1122,7 @@ async fn open_macos_ssh_pty_fallback(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let (clean_host, actual_port) = normalize_host_port(
         config.host.as_deref().unwrap_or(""),
@@ -743,6 +1134,10 @@ async fn open_macos_ssh_pty_fallback(
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .unwrap_or("root");
+
+    if !is_safe_ssh_arg(&clean_host) || !is_safe_ssh_arg(user) {
+        return Err("Invalid SSH username or hostname (must not start with '-' or contain whitespace).".to_string());
+    }
 
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -759,44 +1154,83 @@ async fn open_macos_ssh_pty_fallback(
     cmd.arg("-p");
     cmd.arg(actual_port.to_string());
     cmd.arg("-o");
-    cmd.arg("StrictHostKeyChecking=accept-new");
+    cmd.arg("StrictHostKeyChecking=ask");
 
     let mut temp_key_path: Option<std::path::PathBuf> = None;
     if let Some(key_pem) = config.private_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        let key_file = std::env::temp_dir().join(format!("opentermius_key_{}", config.session_id));
-        if std::fs::write(&key_file, format!("{}\n", key_pem.trim())).is_ok() {
-            let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
-            cmd.arg("-i");
-            cmd.arg(key_file.to_string_lossy().to_string());
-            cmd.arg("-o");
-            cmd.arg("IdentitiesOnly=yes");
-            temp_key_path = Some(key_file);
+        let safe_id = sanitize_session_filename(&config.session_id);
+        let key_file = std::env::temp_dir().join(format!("opentermius_key_{}_{}", safe_id, next_session_gen()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_file)
+            .map_err(|e| format!("Failed to create temporary key file: {}", e))?;
+        if let Err(e) = f.write_all(format!("{}\n", key_pem.trim()).as_bytes()) {
+            let _ = std::fs::remove_file(&key_file);
+            return Err(format!("Failed to write temporary key file: {}", e));
         }
+        cmd.arg("-i");
+        cmd.arg(key_file.to_string_lossy().to_string());
+        cmd.arg("-o");
+        cmd.arg("IdentitiesOnly=yes");
+        temp_key_path = Some(key_file);
     }
+    cmd.arg("--");
     cmd.arg(format!("{}@{}", user, clean_host));
 
-    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let child = match pair.slave.spawn_command(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(p) = temp_key_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e.to_string());
+        }
+    };
     drop(pair.slave);
 
-    let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = Arc::new(Mutex::new(
-        pair.master.take_writer().map_err(|e| e.to_string())?,
-    ));
+    let reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(p) = temp_key_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e.to_string());
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(w) => Arc::new(Mutex::new(w)),
+        Err(e) => {
+            if let Some(p) = temp_key_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e.to_string());
+        }
+    };
+    let child_arc = Arc::new(Mutex::new(child));
+    let child_wait_arc = child_arc.clone();
 
     let session_id_clone = config.session_id.clone();
     let app_clone = app.clone();
     let sessions_arc = state.sessions.clone();
+    let my_gen = next_session_gen();
 
     {
         let mut sessions = state.sessions.lock().await;
-        sessions.insert(
+        if let Some(prev) = sessions.insert(
             config.session_id,
-            SessionHandle::LocalPty {
-                writer,
-                master: Arc::new(Mutex::new(pair.master)),
-                child: Arc::new(Mutex::new(child)),
+            SessionEntry {
+                generation: my_gen,
+                handle: SessionHandle::LocalPty {
+                    writer,
+                    master: Arc::new(Mutex::new(pair.master)),
+                    child: child_arc,
+                },
             },
-        );
+        ) {
+            drop_session_handle_bg(prev.handle);
+        }
     }
 
     std::thread::spawn(move || {
@@ -819,8 +1253,14 @@ async fn open_macos_ssh_pty_fallback(
         if let Some(p) = temp_key_path {
             let _ = std::fs::remove_file(p);
         }
+        if let Ok(mut c) = child_wait_arc.lock() {
+            let _ = c.wait();
+        }
         tauri::async_runtime::block_on(async {
-            sessions_arc.lock().await.remove(&session_id_clone);
+            let mut map = sessions_arc.lock().await;
+            if map.get(&session_id_clone).map(|e| e.generation) == Some(my_gen) {
+                map.remove(&session_id_clone);
+            }
         });
         let exit_event = format!("terminal-exit:{}", session_id_clone);
         let _ = app_clone.emit(&exit_event, ());
@@ -829,10 +1269,64 @@ async fn open_macos_ssh_pty_fallback(
     Ok(())
 }
 
+fn drop_session_handle_bg(handle: SessionHandle) {
+    tauri::async_runtime::spawn(async move {
+        match handle {
+            SessionHandle::LocalPty { child, .. } => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut c) = child.lock() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                })
+                .await;
+            }
+            SessionHandle::RemoteSsh {
+                write_half,
+                session,
+                jump_session,
+            } => {
+                let wh = write_half.lock().await;
+                let _ = wh.close().await;
+                drop(wh);
+                let s = session.lock().await;
+                let _ = s
+                    .disconnect(Disconnect::ByApplication, "Replaced by new session", "en")
+                    .await;
+                drop(s);
+                if let Some(js) = jump_session {
+                    let j = js.lock().await;
+                    let _ = j
+                        .disconnect(Disconnect::ByApplication, "Replaced by new session", "en")
+                        .await;
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            SessionHandle::SerialPort {
+                writer,
+                stop,
+                reader_thread,
+            } => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(writer);
+                    if let Ok(mut guard) = reader_thread.lock() {
+                        if let Some(h) = guard.take() {
+                            let _ = h.join();
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+    });
+}
+
 #[tauri::command]
 async fn terminal_open(
     app: AppHandle,
     state: State<'_, TerminalState>,
+    kbd_state: State<'_, PendingKbdAuthState>,
     config: TerminalOpenConfig,
 ) -> Result<(), String> {
     let is_serial = config.connection_type.as_deref() == Some("serial")
@@ -914,6 +1408,25 @@ async fn terminal_open(
             let session_id_clone = config.session_id.clone();
             let app_clone = app.clone();
             let sessions_arc = state.sessions.clone();
+            let my_gen = next_session_gen();
+            let reader_thread_slot = Arc::new(Mutex::new(None));
+
+            {
+                let mut sessions = state.sessions.lock().await;
+                if let Some(prev) = sessions.insert(
+                    config.session_id.clone(),
+                    SessionEntry {
+                        generation: my_gen,
+                        handle: SessionHandle::SerialPort {
+                            writer,
+                            stop,
+                            reader_thread: reader_thread_slot.clone(),
+                        },
+                    },
+                ) {
+                    drop_session_handle_bg(prev.handle);
+                }
+            }
 
             let join_handle = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -941,23 +1454,18 @@ async fn terminal_open(
 
                 if !stop_clone.load(Ordering::Relaxed) {
                     tauri::async_runtime::block_on(async {
-                        sessions_arc.lock().await.remove(&session_id_clone);
+                        let mut map = sessions_arc.lock().await;
+                        if map.get(&session_id_clone).map(|e| e.generation) == Some(my_gen) {
+                            map.remove(&session_id_clone);
+                        }
                     });
                     let exit_event = format!("terminal-exit:{}", session_id_clone);
                     let _ = app_clone.emit(&exit_event, ());
                 }
             });
 
-            {
-                let mut sessions = state.sessions.lock().await;
-                sessions.insert(
-                    config.session_id.clone(),
-                    SessionHandle::SerialPort {
-                        writer,
-                        stop,
-                        reader_thread: Arc::new(Mutex::new(Some(join_handle))),
-                    },
-                );
+            if let Ok(mut guard) = reader_thread_slot.lock() {
+                *guard = Some(join_handle);
             }
 
             let _ = app.emit(
@@ -978,36 +1486,51 @@ async fn terminal_open(
     if !host_target.is_empty() {
         let port = config.port.unwrap_or(22);
         let username = config.username.as_deref().unwrap_or("root");
-        match establish_ssh_session(
+        let auth_ctx = SshAuthContext {
+            app: Some(&app),
+            session_id: Some(&config.session_id),
+            kbd_state: Some(&kbd_state),
+            use_ssh_agent: config.use_ssh_agent.unwrap_or(false),
+            jump_host: config.jump_host.as_ref(),
+        };
+        match establish_ssh_session_with_ctx(
             &host_target,
             port,
             username,
             config.password.as_deref(),
             config.private_key.as_deref(),
             config.passphrase.as_deref(),
+            auth_ctx,
         )
         .await
         {
-            Ok((session, used_legacy)) => {
-                let channel = session
-                    .channel_open_session()
+            Ok((session, used_legacy, jump_keepalive)) => {
+                emit_ssh_progress(&Some(&app), Some(&config.session_id), "opening_shell", "Opening remote shell channel...");
+                let channel = tokio::time::timeout(Duration::from_secs(15), session.channel_open_session())
                     .await
+                    .map_err(|_| "SSH_TIMEOUT: Timed out opening SSH session channel".to_string())?
                     .map_err(|e| format!("Failed to open SSH channel: {}", e))?;
 
-                if let Err(e) = channel
-                    .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
-                    .await
+                if let Err(e) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    channel.request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[]),
+                )
+                .await
+                .unwrap_or_else(|_| Err(russh::Error::Disconnect))
                 {
                     log::warn!("PTY request with xterm-256color failed ({}), retrying with xterm", e);
-                    channel
-                        .request_pty(true, "xterm", cols as u32, rows as u32, 0, 0, &[])
-                        .await
-                        .map_err(|e2| format!("Failed to request PTY: {}", e2))?;
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        channel.request_pty(true, "xterm", cols as u32, rows as u32, 0, 0, &[]),
+                    )
+                    .await
+                    .map_err(|_| "SSH_TIMEOUT: Timed out requesting PTY".to_string())?
+                    .map_err(|e2| format!("Failed to request PTY: {}", e2))?;
                 }
 
-                channel
-                    .request_shell(true)
+                tokio::time::timeout(Duration::from_secs(15), channel.request_shell(true))
                     .await
+                    .map_err(|_| "SSH_TIMEOUT: Timed out starting remote shell".to_string())?
                     .map_err(|e| format!("Failed to start remote shell: {}", e))?;
 
                 if used_legacy {
@@ -1021,6 +1544,24 @@ async fn terminal_open(
                 let session_id_clone = config.session_id.clone();
                 let app_clone = app.clone();
                 let sessions_arc = state.sessions.clone();
+                let my_gen = next_session_gen();
+
+                {
+                    let mut sessions = state.sessions.lock().await;
+                    if let Some(prev) = sessions.insert(
+                        config.session_id.clone(),
+                        SessionEntry {
+                            generation: my_gen,
+                            handle: SessionHandle::RemoteSsh {
+                                write_half: Arc::new(tokio::sync::Mutex::new(write_half)),
+                                session: Arc::new(tokio::sync::Mutex::new(session)),
+                                jump_session: jump_keepalive.map(|j| Arc::new(tokio::sync::Mutex::new(j))),
+                            },
+                        },
+                    ) {
+                        drop_session_handle_bg(prev.handle);
+                    }
+                }
 
                 tauri::async_runtime::spawn(async move {
                     let event_name = format!("terminal-data:{}", session_id_clone);
@@ -1043,19 +1584,16 @@ async fn terminal_open(
                             _ => {}
                         }
                     }
-                    sessions_arc.lock().await.remove(&session_id_clone);
+                    let mut map = sessions_arc.lock().await;
+                    if map.get(&session_id_clone).map(|e| e.generation) == Some(my_gen) {
+                        map.remove(&session_id_clone);
+                    }
+                    drop(map);
                     let exit_event = format!("terminal-exit:{}", session_id_clone);
                     let _ = app_clone.emit(&exit_event, ());
                 });
 
-                let mut sessions = state.sessions.lock().await;
-                sessions.insert(
-                    config.session_id,
-                    SessionHandle::RemoteSsh {
-                        write_half: Arc::new(tokio::sync::Mutex::new(write_half)),
-                        session: Arc::new(tokio::sync::Mutex::new(session)),
-                    },
-                );
+                emit_ssh_progress(&Some(&app), Some(&config.session_id), "connected", "Connected.");
                 return Ok(());
             }
             Err(err) => {
@@ -1115,20 +1653,28 @@ async fn terminal_open(
         pair.master.take_writer().map_err(|e| e.to_string())?,
     ));
 
+    let child_arc = Arc::new(Mutex::new(child));
+    let child_wait_arc = child_arc.clone();
     let session_id_clone = config.session_id.clone();
     let app_clone = app.clone();
     let sessions_arc = state.sessions.clone();
+    let my_gen = next_session_gen();
 
     {
         let mut sessions = state.sessions.lock().await;
-        sessions.insert(
+        if let Some(prev) = sessions.insert(
             config.session_id,
-            SessionHandle::LocalPty {
-                writer,
-                master: Arc::new(Mutex::new(pair.master)),
-                child: Arc::new(Mutex::new(child)),
+            SessionEntry {
+                generation: my_gen,
+                handle: SessionHandle::LocalPty {
+                    writer,
+                    master: Arc::new(Mutex::new(pair.master)),
+                    child: child_arc,
+                },
             },
-        );
+        ) {
+            drop_session_handle_bg(prev.handle);
+        }
     }
 
     std::thread::spawn(move || {
@@ -1148,8 +1694,14 @@ async fn terminal_open(
                 Err(_) => break,
             }
         }
+        if let Ok(mut c) = child_wait_arc.lock() {
+            let _ = c.wait();
+        }
         tauri::async_runtime::block_on(async {
-            sessions_arc.lock().await.remove(&session_id_clone);
+            let mut map = sessions_arc.lock().await;
+            if map.get(&session_id_clone).map(|e| e.generation) == Some(my_gen) {
+                map.remove(&session_id_clone);
+            }
         });
         let exit_event = format!("terminal-exit:{}", session_id_clone);
         let _ = app_clone.emit(&exit_event, ());
@@ -1173,7 +1725,7 @@ async fn terminal_write(
 
     let target = {
         let sessions = state.sessions.lock().await;
-        match sessions.get(&session_id) {
+        match sessions.get(&session_id).map(|e| &e.handle) {
             Some(SessionHandle::LocalPty { writer, .. }) => Ok(WriteTarget::LocalPty(writer.clone())),
             Some(SessionHandle::RemoteSsh { write_half, .. }) => {
                 Ok(WriteTarget::RemoteSsh(write_half.clone()))
@@ -1221,7 +1773,7 @@ async fn terminal_resize(
 ) -> Result<(), String> {
     let target = {
         let sessions = state.sessions.lock().await;
-        match sessions.get(&session_id) {
+        match sessions.get(&session_id).map(|e| &e.handle) {
             Some(SessionHandle::LocalPty { master, .. }) => Ok((Some(master.clone()), None)),
             Some(SessionHandle::RemoteSsh { write_half, .. }) => Ok((None, Some(write_half.clone()))),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1255,7 +1807,7 @@ async fn terminal_resize(
 async fn terminal_close(state: State<'_, TerminalState>, session_id: String) -> Result<(), String> {
     let removed = {
         let mut sessions = state.sessions.lock().await;
-        sessions.remove(&session_id)
+        sessions.remove(&session_id).map(|e| e.handle)
     };
     if let Some(handle) = removed {
         match handle {
@@ -1271,6 +1823,7 @@ async fn terminal_close(state: State<'_, TerminalState>, session_id: String) -> 
             SessionHandle::RemoteSsh {
                 write_half,
                 session,
+                jump_session,
             } => {
                 let wh = write_half.lock().await;
                 let _ = wh.close().await;
@@ -1279,6 +1832,13 @@ async fn terminal_close(state: State<'_, TerminalState>, session_id: String) -> 
                 let _ = s
                     .disconnect(Disconnect::ByApplication, "Closed by user", "en")
                     .await;
+                drop(s);
+                if let Some(js) = jump_session {
+                    let j = js.lock().await;
+                    let _ = j
+                        .disconnect(Disconnect::ByApplication, "Closed by user", "en")
+                        .await;
+                }
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             SessionHandle::SerialPort {
@@ -1354,6 +1914,17 @@ fn sftp_pool_key(cfg: &SftpConnectionConfig) -> String {
     format!("{}:{}:{}", clean_host, actual_port, user)
 }
 
+fn is_sftp_transport_error(err: &russh_sftp::client::error::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("eof")
+        || msg.contains("closed")
+        || msg.contains("disconnect")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("unexpected")
+        || msg.contains("io error")
+}
+
 async fn open_sftp_session(
     cfg: &SftpConnectionConfig,
 ) -> Result<(client::Handle<SshClientHandler>, SftpSession), String> {
@@ -1367,18 +1938,19 @@ async fn open_sftp_session(
     )
     .await?;
 
-    let channel = session
-        .channel_open_session()
+    let channel = tokio::time::timeout(Duration::from_secs(15), session.channel_open_session())
         .await
+        .map_err(|_| "SSH_TIMEOUT: Timed out opening SSH channel for SFTP".to_string())?
         .map_err(|e| format!("Failed to open SSH channel for SFTP: {}", e))?;
 
-    channel
-        .request_subsystem(true, "sftp")
+    tokio::time::timeout(Duration::from_secs(15), channel.request_subsystem(true, "sftp"))
         .await
+        .map_err(|_| "SSH_TIMEOUT: Timed out starting SFTP subsystem".to_string())?
         .map_err(|e| format!("Failed to start SFTP subsystem: {}", e))?;
 
-    let sftp = SftpSession::new(channel.into_stream())
+    let sftp = tokio::time::timeout(Duration::from_secs(15), SftpSession::new(channel.into_stream()))
         .await
+        .map_err(|_| "SSH_TIMEOUT: Timed out initializing SFTP session".to_string())?
         .map_err(|e| format!("Failed to initialize SFTP session: {}", e))?;
 
     Ok((session, sftp))
@@ -1434,7 +2006,7 @@ async fn sftp_list(
 
     let read_dir = match sftp.read_dir(&canonical).await {
         Ok(rd) => rd,
-        Err(_) => {
+        Err(e) if is_sftp_transport_error(&e) => {
             sftp = get_pooled_sftp(&pool, &config, true).await?;
             canonical = sftp
                 .canonicalize(target)
@@ -1442,8 +2014,9 @@ async fn sftp_list(
                 .unwrap_or_else(|_| target.to_string());
             sftp.read_dir(&canonical)
                 .await
-                .map_err(|e| format!("Failed to read remote directory '{}': {}", canonical, e))?
+                .map_err(|e2| format!("Failed to read remote directory '{}': {}", canonical, e2))?
         }
+        Err(e) => return Err(format!("Failed to read remote directory '{}': {}", canonical, e)),
     };
 
     let mut items = Vec::new();
@@ -1478,11 +2051,7 @@ async fn sftp_list(
         });
     }
 
-    items.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    items.sort_by_cached_key(|item| (!item.is_dir, item.name.to_lowercase()));
 
     Ok(RemoteSftpListResult {
         path: canonical,
@@ -1541,16 +2110,17 @@ async fn sftp_read_bytes(
     pool: State<'_, SftpPoolState>,
     config: SftpConnectionConfig,
     path: String,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut sftp = get_pooled_sftp(&pool, &config, false).await?;
     let meta = match sftp.metadata(&path).await {
         Ok(m) => m,
-        Err(_) => {
+        Err(e) if is_sftp_transport_error(&e) => {
             sftp = get_pooled_sftp(&pool, &config, true).await?;
             sftp.metadata(&path)
                 .await
-                .map_err(|e| format!("Failed to stat '{}': {}", path, e))?
+                .map_err(|e2| format!("Failed to stat '{}': {}", path, e2))?
         }
+        Err(e) => return Err(format!("Failed to stat '{}': {}", path, e)),
     };
     if meta.len() > MAX_TRANSFER_BYTES {
         return Err(format!(
@@ -1558,9 +2128,29 @@ async fn sftp_read_bytes(
             path
         ));
     }
-    sftp.read(&path)
+    let mut file = sftp
+        .open(&path)
         .await
-        .map_err(|e| format!("Failed to download '{}': {}", path, e))
+        .map_err(|e| format!("Failed to open '{}': {}", path, e))?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("Failed to download '{}': {}", path, e))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() + n) as u64 > MAX_TRANSFER_BYTES {
+            return Err(format!(
+                "File '{}' exceeds 100 MB in-memory transfer limit",
+                path
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(tauri::ipc::Response::new(out))
 }
 
 #[tauri::command]
@@ -1570,15 +2160,22 @@ async fn sftp_write_bytes(
     path: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    if data.len() as u64 > MAX_TRANSFER_BYTES {
+        return Err(format!(
+            "File '{}' exceeds 100 MB in-memory transfer limit",
+            path
+        ));
+    }
     let mut sftp = get_pooled_sftp(&pool, &config, false).await?;
     let mut file = match sftp.create(&path).await {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) if is_sftp_transport_error(&e) => {
             sftp = get_pooled_sftp(&pool, &config, true).await?;
             sftp.create(&path)
                 .await
-                .map_err(|e| format!("Failed to create remote file '{}': {}", path, e))?
+                .map_err(|e2| format!("Failed to create remote file '{}': {}", path, e2))?
         }
+        Err(e) => return Err(format!("Failed to create remote file '{}': {}", path, e)),
     };
     if let Err(e) = file.write_all(&data).await {
         evict_pooled_sftp(&pool, &config).await;
@@ -1662,9 +2259,15 @@ async fn ssh_generate_keypair(
     .map_err(|e| e.to_string())?
 }
 
+struct RunningTunnel {
+    shutdown_tx: watch::Sender<bool>,
+    handle: tauri::async_runtime::JoinHandle<()>,
+    ssh: Arc<client::Handle<SshClientHandler>>,
+}
+
 #[derive(Default)]
 pub struct TunnelState {
-    tunnels: Arc<tokio::sync::Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
+    tunnels: Arc<tokio::sync::Mutex<HashMap<String, RunningTunnel>>>,
 }
 
 #[derive(Deserialize)]
@@ -1685,17 +2288,23 @@ pub struct TunnelStartConfig {
 
 async fn handle_socks5_client(
     mut stream: tokio::net::TcpStream,
-    ssh: Arc<tokio::sync::Mutex<client::Handle<SshClientHandler>>>,
+    ssh: Arc<client::Handle<SshClientHandler>>,
     peer_port: u32,
 ) -> Result<(), String> {
     let mut head = [0u8; 2];
-    stream.read_exact(&mut head).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+        .await
+        .map_err(|_| "SOCKS5 handshake timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     if head[0] != 0x05 {
         return Err("Unsupported SOCKS version".to_string());
     }
     let nmethods = head[1] as usize;
     let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut methods))
+        .await
+        .map_err(|_| "SOCKS5 methods read timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     if !methods.contains(&0x00) {
         let _ = stream.write_all(&[0x05, 0xFF]).await;
         return Err("No supported SOCKS5 auth method".to_string());
@@ -1703,7 +2312,10 @@ async fn handle_socks5_client(
     stream.write_all(&[0x05, 0x00]).await.map_err(|e| e.to_string())?;
 
     let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut req))
+        .await
+        .map_err(|_| "SOCKS5 request read timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     if req[0] != 0x05 || req[1] != 0x01 {
         let _ = stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
         return Err("Only SOCKS5 CONNECT is supported".to_string());
@@ -1712,19 +2324,31 @@ async fn handle_socks5_client(
     let target_host = match req[3] {
         0x01 => {
             let mut ip = [0u8; 4];
-            stream.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut ip))
+                .await
+                .map_err(|_| "SOCKS5 address read timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             std::net::Ipv4Addr::from(ip).to_string()
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len))
+                .await
+                .map_err(|_| "SOCKS5 domain length read timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             let mut domain = vec![0u8; len[0] as usize];
-            stream.read_exact(&mut domain).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut domain))
+                .await
+                .map_err(|_| "SOCKS5 domain read timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             String::from_utf8_lossy(&domain).to_string()
         }
         0x04 => {
             let mut ip = [0u8; 16];
-            stream.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut ip))
+                .await
+                .map_err(|_| "SOCKS5 IPv6 read timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             std::net::Ipv6Addr::from(ip).to_string()
         }
         _ => {
@@ -1734,14 +2358,18 @@ async fn handle_socks5_client(
     };
 
     let mut port_buf = [0u8; 2];
-    stream.read_exact(&mut port_buf).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut port_buf))
+        .await
+        .map_err(|_| "SOCKS5 port read timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     let target_port = u16::from_be_bytes(port_buf) as u32;
 
-    let channel = {
-        let s = ssh.lock().await;
-        s.channel_open_direct_tcpip(target_host, target_port, "127.0.0.1", peer_port)
-            .await
-    };
+    let channel = tokio::time::timeout(
+        Duration::from_secs(15),
+        ssh.channel_open_direct_tcpip(target_host, target_port, "127.0.0.1", peer_port),
+    )
+    .await
+    .map_err(|_| "Direct TCP/IP tunnel open timed out".to_string())?;
     let channel = match channel {
         Ok(ch) => ch,
         Err(e) => {
@@ -1766,7 +2394,12 @@ async fn tunnel_start(
     config: TunnelStartConfig,
 ) -> Result<(), String> {
     if let Some(prev) = state.tunnels.lock().await.remove(&config.tunnel_id) {
-        prev.abort();
+        let _ = prev.shutdown_tx.send(true);
+        prev.handle.abort();
+        let _ = prev
+            .ssh
+            .disconnect(Disconnect::ByApplication, "Tunnel restarted", "en")
+            .await;
     }
 
     let listener = TcpListener::bind(("127.0.0.1", config.local_port))
@@ -1783,7 +2416,9 @@ async fn tunnel_start(
     )
     .await?;
 
-    let ssh = Arc::new(tokio::sync::Mutex::new(session));
+    let ssh = Arc::new(session);
+    let ssh_for_state = ssh.clone();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let tunnel_id = config.tunnel_id.clone();
     let tunnel_type = config.tunnel_type.clone();
     let remote_host = config
@@ -1795,44 +2430,75 @@ async fn tunnel_start(
 
     let handle = tauri::async_runtime::spawn(async move {
         loop {
-            let Ok((mut tcp_stream, peer_addr)) = listener.accept().await else {
-                break;
-            };
-            let ssh_clone = ssh.clone();
-            let t_type = tunnel_type.clone();
-            let r_host = remote_host.clone();
-            let peer_port = peer_addr.port() as u32;
-
-            tauri::async_runtime::spawn(async move {
-                if t_type == "dynamic" {
-                    let _ = handle_socks5_client(tcp_stream, ssh_clone, peer_port).await;
-                } else {
-                    let ch = {
-                        let s = ssh_clone.lock().await;
-                        s.channel_open_direct_tcpip(r_host, remote_port, "127.0.0.1", peer_port)
-                            .await
-                    };
-                    if let Ok(channel) = ch {
-                        let mut ch_stream = channel.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ch_stream).await;
-                    }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    break;
                 }
-            });
+                accept_res = listener.accept() => {
+                    let Ok((mut tcp_stream, peer_addr)) = accept_res else {
+                        break;
+                    };
+                    let ssh_clone = ssh.clone();
+                    let t_type = tunnel_type.clone();
+                    let r_host = remote_host.clone();
+                    let peer_port = peer_addr.port() as u32;
+                    let mut conn_shutdown = shutdown_rx.clone();
+
+                    tauri::async_runtime::spawn(async move {
+                        let work = async {
+                            if t_type == "dynamic" {
+                                let _ = handle_socks5_client(tcp_stream, ssh_clone, peer_port).await;
+                            } else {
+                                let ch = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    ssh_clone.channel_open_direct_tcpip(r_host, remote_port, "127.0.0.1", peer_port),
+                                )
+                                .await;
+                                if let Ok(Ok(channel)) = ch {
+                                    let mut ch_stream = channel.into_stream();
+                                    let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ch_stream).await;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = conn_shutdown.changed() => {}
+                            _ = work => {}
+                        }
+                    });
+                }
+            }
         }
         tunnels_arc.lock().await.remove(&tunnel_id);
         let _ = app.emit(&format!("tunnel-closed:{}", tunnel_id), ());
     });
 
-    state.tunnels.lock().await.insert(config.tunnel_id, handle);
+    state.tunnels.lock().await.insert(
+        config.tunnel_id,
+        RunningTunnel {
+            shutdown_tx,
+            handle,
+            ssh: ssh_for_state,
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
 async fn tunnel_stop(state: State<'_, TunnelState>, tunnel_id: String) -> Result<(), String> {
-    if let Some(handle) = state.tunnels.lock().await.remove(&tunnel_id) {
-        handle.abort();
+    if let Some(running) = state.tunnels.lock().await.remove(&tunnel_id) {
+        let _ = running.shutdown_tx.send(true);
+        running.handle.abort();
+        let _ = running
+            .ssh
+            .disconnect(Disconnect::ByApplication, "Tunnel stopped by user", "en")
+            .await;
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn tunnel_list_active(state: State<'_, TunnelState>) -> Result<Vec<String>, String> {
+    Ok(state.tunnels.lock().await.keys().cloned().collect())
 }
 
 // ============================================================================
@@ -1856,6 +2522,21 @@ pub struct LocalFsListResult {
     pub items: Vec<LocalFsItem>,
 }
 
+fn strip_windows_verbatim(p: String) -> String {
+    #[cfg(target_os = "windows")]
+    if let Some(stripped) = p.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    p
+}
+
+fn validate_local_fs_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("Invalid path: contains null byte".to_string());
+    }
+    Ok(PathBuf::from(raw.trim()))
+}
+
 #[tauri::command]
 async fn local_fs_list(path: String) -> Result<LocalFsListResult, String> {
     tokio::task::spawn_blocking(move || {
@@ -1873,7 +2554,7 @@ async fn local_fs_list(path: String) -> Result<LocalFsListResult, String> {
                 }
             })
         } else {
-            PathBuf::from(path.trim())
+            validate_local_fs_path(&path)?
         };
 
         let canonical = std::fs::canonicalize(&target).unwrap_or(target);
@@ -1905,7 +2586,7 @@ async fn local_fs_list(path: String) -> Result<LocalFsListResult, String> {
 
             items.push(LocalFsItem {
                 name,
-                path: entry_path.to_string_lossy().to_string(),
+                path: strip_windows_verbatim(entry_path.to_string_lossy().to_string()),
                 size,
                 is_dir,
                 mod_time: mod_secs.to_string(),
@@ -1913,14 +2594,10 @@ async fn local_fs_list(path: String) -> Result<LocalFsListResult, String> {
             });
         }
 
-        items.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        items.sort_by_cached_key(|item| (!item.is_dir, item.name.to_lowercase()));
 
         Ok(LocalFsListResult {
-            path: canonical.to_string_lossy().to_string(),
+            path: strip_windows_verbatim(canonical.to_string_lossy().to_string()),
             items,
         })
     })
@@ -1930,15 +2607,29 @@ async fn local_fs_list(path: String) -> Result<LocalFsListResult, String> {
 
 #[tauri::command]
 async fn local_fs_mkdir(path: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || std::fs::create_dir_all(path).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let p = validate_local_fs_path(&path)?;
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn local_fs_delete(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let p = PathBuf::from(&path);
+        let p = validate_local_fs_path(&path)?;
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if canon.parent().is_none() {
+            return Err("Refusing to delete filesystem root".to_string());
+        }
+        if let Some(home) = user_home_dir() {
+            if let Ok(home_canon) = std::fs::canonicalize(&home) {
+                if canon == home_canon {
+                    return Err("Refusing to delete user home directory".to_string());
+                }
+            }
+        }
         if p.is_dir() {
             std::fs::remove_dir_all(p).map_err(|e| e.to_string())
         } else {
@@ -1950,16 +2641,18 @@ async fn local_fs_delete(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn local_fs_read_bytes(path: String) -> Result<Vec<u8>, String> {
+async fn local_fs_read_bytes(path: String) -> Result<tauri::ipc::Response, String> {
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        let p = validate_local_fs_path(&path)?;
+        let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
         if meta.len() > MAX_TRANSFER_BYTES {
             return Err(format!(
                 "File '{}' exceeds 100 MB in-memory transfer limit",
                 path
             ));
         }
-        std::fs::read(path).map_err(|e| e.to_string())
+        let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+        Ok(tauri::ipc::Response::new(bytes))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1967,9 +2660,18 @@ async fn local_fs_read_bytes(path: String) -> Result<Vec<u8>, String> {
 
 #[tauri::command]
 async fn local_fs_write_bytes(path: String, data: Vec<u8>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || std::fs::write(path, data).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let p = validate_local_fs_path(&path)?;
+        if data.len() as u64 > MAX_TRANSFER_BYTES {
+            return Err(format!(
+                "File '{}' exceeds 100 MB in-memory transfer limit",
+                path
+            ));
+        }
+        std::fs::write(p, data).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1985,7 +2687,7 @@ async fn local_fs_rename(old_path: String, new_path: String) -> Result<(), Strin
 
 #[derive(Default)]
 pub struct AppStoreState {
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -2042,6 +2744,11 @@ fn write_store_atomic(path: &std::path::Path, map: &HashMap<String, String>) -> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create app store directory: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     let json = serde_json::to_string_pretty(map)
@@ -2053,39 +2760,53 @@ fn write_store_atomic(path: &std::path::Path, map: &HashMap<String, String>) -> 
         .unwrap_or_else(|| "app_state.json.tmp".to_string());
     let tmp_path = path.with_file_name(tmp_name);
 
-    std::fs::write(&tmp_path, &json)
-        .map_err(|e| format!("Failed to write temporary app store: {}", e))?;
-
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to open temporary app store: {}", e))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Failed to write temporary app store: {}", e))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, &json)
+            .map_err(|e| format!("Failed to write temporary app store: {}", e))?;
     }
 
-    if let Err(_rename_err) = std::fs::rename(&tmp_path, path) {
-        std::fs::write(path, &json)
-            .map_err(|e| format!("Failed to write app store: {}", e))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize app store atomically: {}", rename_err));
     }
 
     Ok(())
 }
 
 #[tauri::command]
-fn app_storage_load(
+async fn app_storage_load(
     app: AppHandle,
     store: State<'_, AppStoreState>,
 ) -> Result<HashMap<String, String>, String> {
     let path = app_state_file_path(&app)?;
-    let _guard = store
-        .lock
-        .lock()
-        .map_err(|_| "App store lock poisoned".to_string())?;
-    Ok(read_store_from_path(&path))
+    let lock = store.lock.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "App store lock poisoned".to_string())?;
+        Ok(read_store_from_path(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn app_storage_set(
+async fn app_storage_set(
     app: AppHandle,
     store: State<'_, AppStoreState>,
     entries: HashMap<String, String>,
@@ -2094,17 +2815,21 @@ fn app_storage_set(
         return Ok(());
     }
     let path = app_state_file_path(&app)?;
-    let _guard = store
-        .lock
-        .lock()
-        .map_err(|_| "App store lock poisoned".to_string())?;
-    let mut map = read_store_from_path(&path);
-    map.extend(entries);
-    write_store_atomic(&path, &map)
+    let lock = store.lock.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "App store lock poisoned".to_string())?;
+        let mut map = read_store_from_path(&path);
+        map.extend(entries);
+        write_store_atomic(&path, &map)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn app_storage_remove(
+async fn app_storage_remove(
     app: AppHandle,
     store: State<'_, AppStoreState>,
     keys: Vec<String>,
@@ -2113,15 +2838,19 @@ fn app_storage_remove(
         return Ok(());
     }
     let path = app_state_file_path(&app)?;
-    let _guard = store
-        .lock
-        .lock()
-        .map_err(|_| "App store lock poisoned".to_string())?;
-    let mut map = read_store_from_path(&path);
-    for key in keys {
-        map.remove(&key);
-    }
-    write_store_atomic(&path, &map)
+    let lock = store.lock.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "App store lock poisoned".to_string())?;
+        let mut map = read_store_from_path(&path);
+        for key in keys {
+            map.remove(&key);
+        }
+        write_store_atomic(&path, &map)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2129,6 +2858,7 @@ pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .manage(TerminalState::default())
+        .manage(PendingKbdAuthState::default())
         .manage(SftpPoolState::default())
         .manage(TunnelState::default())
         .manage(AppStoreState::default())
@@ -2153,9 +2883,11 @@ pub fn run() {
             terminal_close,
             serial_list_ports,
             ssh_trust_host_key,
+            ssh_kbd_interactive_respond,
             ssh_generate_keypair,
             tunnel_start,
             tunnel_stop,
+            tunnel_list_active,
             sftp_list,
             sftp_mkdir,
             sftp_delete,

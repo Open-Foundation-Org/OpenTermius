@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,17 +24,39 @@ func generateRandomVaultSecret() string {
 type VaultUseCase struct {
 	vaultRepo ports.VaultRepository
 	userRepo  ports.UserRepository
+	initMu    sync.Mutex
+	initLocks map[uuid.UUID]*sync.Mutex
 }
 
 func NewVaultUseCase(vaultRepo ports.VaultRepository, userRepo ports.UserRepository) *VaultUseCase {
 	return &VaultUseCase{
 		vaultRepo: vaultRepo,
 		userRepo:  userRepo,
+		initLocks: make(map[uuid.UUID]*sync.Mutex),
 	}
+}
+
+func (v *VaultUseCase) userInitLock(userID uuid.UUID) *sync.Mutex {
+	v.initMu.Lock()
+	defer v.initMu.Unlock()
+	if v.initLocks == nil {
+		v.initLocks = make(map[uuid.UUID]*sync.Mutex)
+	}
+	mu, ok := v.initLocks[userID]
+	if !ok {
+		mu = &sync.Mutex{}
+		v.initLocks[userID] = mu
+	}
+	return mu
 }
 
 func (v *VaultUseCase) CreateVault(ctx context.Context, ownerID uuid.UUID, name string, vaultType domain.VaultType, encryptedKey string) (*domain.Vault, error) {
 	if name == "" || encryptedKey == "" {
+		return nil, domain.ErrInvalidInput
+	}
+	switch vaultType {
+	case domain.VaultTypePersonal, domain.VaultTypeTeam:
+	default:
 		return nil, domain.ErrInvalidInput
 	}
 
@@ -73,9 +96,19 @@ func (v *VaultUseCase) ListUserVaults(ctx context.Context, userID uuid.UUID) ([]
 		return nil, err
 	}
 	if len(vaults) == 0 && userID != uuid.Nil {
-		personal, createErr := v.CreateVault(ctx, userID, "Personal Vault", domain.VaultTypePersonal, generateRandomVaultSecret())
-		if createErr == nil && personal != nil {
-			return []domain.Vault{*personal}, nil
+		mu := v.userInitLock(userID)
+		mu.Lock()
+		defer mu.Unlock()
+		// Re-check under per-user lock to prevent duplicate Personal Vaults on concurrent initial loads
+		vaults, err = v.vaultRepo.ListByUser(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		if len(vaults) == 0 {
+			personal, createErr := v.CreateVault(ctx, userID, "Personal Vault", domain.VaultTypePersonal, generateRandomVaultSecret())
+			if createErr == nil && personal != nil {
+				return []domain.Vault{*personal}, nil
+			}
 		}
 	}
 	return vaults, nil
@@ -96,6 +129,11 @@ func (v *VaultUseCase) CreateItem(ctx context.Context, userID, vaultID uuid.UUID
 	}
 
 	if label == "" || ciphertext == "" || nonce == "" {
+		return nil, domain.ErrInvalidInput
+	}
+	switch kind {
+	case domain.ItemKindHost, domain.ItemKindKey, domain.ItemKindIdentity, domain.ItemKindSnippet, domain.ItemKindTunnel:
+	default:
 		return nil, domain.ErrInvalidInput
 	}
 
@@ -132,7 +170,12 @@ func (v *VaultUseCase) UpdateItem(ctx context.Context, userID, vaultID, itemID u
 		return nil, domain.ErrForbidden
 	}
 	if role == domain.VaultRoleMember {
-		// members may have read-only in some configurations, but can edit if permitted
+		if vault, vErr := v.vaultRepo.GetByID(ctx, vaultID); vErr == nil && vault != nil && vault.Type == domain.VaultTypeTeam {
+			return nil, domain.ErrForbidden
+		}
+	}
+	if label == "" || ciphertext == "" || nonce == "" {
+		return nil, domain.ErrInvalidInput
 	}
 
 	existing, err := v.vaultRepo.GetItemByID(ctx, vaultID, itemID)
@@ -209,6 +252,16 @@ func (v *VaultUseCase) InviteMember(ctx context.Context, callerID, vaultID uuid.
 	targetUser, err := v.userRepo.GetByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
 	if err != nil {
 		return nil, domain.ErrNotFound
+	}
+
+	// Prevent non-owners (e.g., admins) from demoting/overwriting an existing vault owner
+	if existingRole, roleErr := v.vaultRepo.GetMemberRole(ctx, vaultID, targetUser.ID); roleErr == nil {
+		if existingRole == domain.VaultRoleOwner && callerRole != domain.VaultRoleOwner {
+			return nil, domain.ErrForbidden
+		}
+		if existingRole == domain.VaultRoleOwner && normalizedRole != domain.VaultRoleOwner {
+			return nil, domain.ErrForbidden
+		}
 	}
 
 	member := &domain.VaultMember{

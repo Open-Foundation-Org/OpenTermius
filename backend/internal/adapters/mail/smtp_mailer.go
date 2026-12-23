@@ -1,10 +1,12 @@
 package mail
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"net/smtp"
+	"os"
 	"strings"
 	"time"
 
@@ -23,7 +25,24 @@ func sanitizeHeader(v string) string {
 	return strings.TrimSpace(v)
 }
 
-func (m *SMTPMailer) Send(cfg *domain.SMTPSettings, toEmail, subject, plainBody string) error {
+func validateSMTPHost(ctx context.Context, host string) error {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_SMTP")), "true") {
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("failed to resolve SMTP host: %w", err)
+	}
+	for _, addr := range ips {
+		ip := addr.IP
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("SMTP host resolves to a restricted private or loopback address")
+		}
+	}
+	return nil
+}
+
+func (m *SMTPMailer) Send(ctx context.Context, cfg *domain.SMTPSettings, toEmail, subject, plainBody string) error {
 	if cfg == nil || !cfg.Enabled {
 		return fmt.Errorf("SMTP is disabled")
 	}
@@ -32,6 +51,9 @@ func (m *SMTPMailer) Send(cfg *domain.SMTPSettings, toEmail, subject, plainBody 
 	toEmail = sanitizeHeader(toEmail)
 	if host == "" || fromEmail == "" || toEmail == "" {
 		return fmt.Errorf("incomplete SMTP configuration (host, from_email, recipient required)")
+	}
+	if err := validateSMTPHost(ctx, host); err != nil {
+		return err
 	}
 	port := cfg.Port
 	if port <= 0 {
@@ -55,6 +77,10 @@ func (m *SMTPMailer) Send(cfg *domain.SMTPSettings, toEmail, subject, plainBody 
 
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	deadline := time.Now().Add(15 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 
 	var client *smtp.Client
 	var err error
@@ -64,16 +90,18 @@ func (m *SMTPMailer) Send(cfg *domain.SMTPSettings, toEmail, subject, plainBody 
 		if dialErr != nil {
 			return fmt.Errorf("SMTP TLS dial failed: %w", dialErr)
 		}
+		_ = tlsConn.SetDeadline(deadline)
 		client, err = smtp.NewClient(tlsConn, host)
 		if err != nil {
 			_ = tlsConn.Close()
 			return fmt.Errorf("SMTP client init failed: %w", err)
 		}
 	} else {
-		conn, dialErr := dialer.Dial("tcp", addr)
+		conn, dialErr := dialer.DialContext(ctx, "tcp", addr)
 		if dialErr != nil {
 			return fmt.Errorf("SMTP dial failed: %w", dialErr)
 		}
+		_ = conn.SetDeadline(deadline)
 		client, err = smtp.NewClient(conn, host)
 		if err != nil {
 			_ = conn.Close()

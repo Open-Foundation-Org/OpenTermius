@@ -89,11 +89,8 @@ func (p *relayPeer) send(msgType int, data []byte) error {
 	default:
 	}
 
-	cp := make([]byte, len(data))
-	copy(cp, data)
-
 	select {
-	case p.sendCh <- relayOutFrame{msgType: msgType, data: cp}:
+	case p.sendCh <- relayOutFrame{msgType: msgType, data: data}:
 		return nil
 	case <-p.doneCh:
 		return errors.New("peer closed")
@@ -323,42 +320,16 @@ func (h *CollabHandler) CreateRelayTicket(w http.ResponseWriter, r *http.Request
 func (h *CollabHandler) RelayWS(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("sessionId")
 	ticketToken := r.URL.Query().Get("ticket")
-	token := r.URL.Query().Get("token")
-	role := r.URL.Query().Get("role")
-	requestID := r.URL.Query().Get("request_id")
 
-	if sessionID == "" || (ticketToken == "" && token == "") {
-		writeJSONError(w, http.StatusUnauthorized, "sessionId and ticket are required")
+	if sessionID == "" || ticketToken == "" {
+		writeJSONError(w, http.StatusUnauthorized, "sessionId and one-time ticket are required")
 		return
 	}
 
-	var (
-		userID  uuid.UUID
-		mode    string
-		allowed bool
-	)
-
-	if ticketToken != "" {
-		userID, mode, allowed = h.presenceUC.RedeemRelayTicket(sessionID, ticketToken)
-		if !allowed {
-			writeJSONError(w, http.StatusUnauthorized, "invalid, expired, or already-used relay ticket")
-			return
-		}
-	} else {
-		var err error
-		userID, err = h.authService.ValidateToken(r.Context(), token)
-		if err != nil {
-			writeJSONError(w, http.StatusUnauthorized, "invalid or expired token")
-			return
-		}
-		if role != "host" {
-			role = "viewer"
-		}
-		mode, allowed = h.presenceUC.ValidateRelayJoin(sessionID, userID, role, requestID)
-		if !allowed {
-			writeJSONError(w, http.StatusForbidden, "remote relay access not approved")
-			return
-		}
+	userID, mode, allowed := h.presenceUC.RedeemRelayTicket(sessionID, ticketToken)
+	if !allowed {
+		writeJSONError(w, http.StatusUnauthorized, "invalid, expired, or already-used relay ticket")
+		return
 	}
 
 	userName := h.presenceUC.GetUserName(r.Context(), userID)
@@ -375,21 +346,6 @@ func (h *CollabHandler) RelayWS(w http.ResponseWriter, r *http.Request) {
 
 	peer := newRelayPeer(conn, userID.String(), userName, mode)
 	room := h.getOrCreateRoom(sessionID)
-
-	if mode == "host" {
-		room.mu.RLock()
-		existingHost := room.host
-		room.mu.RUnlock()
-		if existingHost != nil && existingHost.userID != peer.userID {
-			_ = conn.WriteControl(
-				websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "session already owned by another host"),
-				time.Now().Add(2*time.Second),
-			)
-			peer.close()
-			return
-		}
-	}
 
 	broadcastState := func() {
 		room.mu.RLock()
@@ -428,11 +384,22 @@ func (h *CollabHandler) RelayWS(w http.ResponseWriter, r *http.Request) {
 
 	if mode == "host" {
 		room.mu.Lock()
-		if room.host != nil {
-			room.host.close()
+		if room.host != nil && room.host.userID != peer.userID {
+			room.mu.Unlock()
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "session already owned by another host"),
+				time.Now().Add(2*time.Second),
+			)
+			peer.close()
+			return
 		}
+		oldHost := room.host
 		room.host = peer
 		room.mu.Unlock()
+		if oldHost != nil {
+			oldHost.close()
+		}
 		broadcastState()
 	} else {
 		room.mu.Lock()
@@ -443,36 +410,45 @@ func (h *CollabHandler) RelayWS(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		peer.close()
+		var (
+			empty         bool
+			shouldBcast   bool
+		)
+		h.roomsMu.Lock()
 		room.mu.Lock()
 		if mode == "host" {
+			// Only tear down viewers if THIS peer is still the active host (not replaced by reconnect)
 			if room.host == peer {
 				room.host = nil
 				h.presenceUC.RevokeSessionApprovals(sessionID)
+				endedMsg, _ := json.Marshal(map[string]any{
+					"type":   "relay_ended",
+					"reason": "Host stopped sharing this session",
+				})
+				for v := range room.viewers {
+					_ = v.send(websocket.TextMessage, endedMsg)
+					go func(vp *relayPeer) {
+						time.Sleep(120 * time.Millisecond)
+						vp.close()
+					}(v)
+				}
+				room.viewers = make(map[*relayPeer]struct{})
+				shouldBcast = true
 			}
-			endedMsg, _ := json.Marshal(map[string]any{
-				"type":   "relay_ended",
-				"reason": "Host stopped sharing this session",
-			})
-			for v := range room.viewers {
-				_ = v.send(websocket.TextMessage, endedMsg)
-				go func(vp *relayPeer) {
-					time.Sleep(120 * time.Millisecond)
-					vp.close()
-				}(v)
-			}
-			room.viewers = make(map[*relayPeer]struct{})
 		} else {
 			delete(room.viewers, peer)
+			shouldBcast = true
 		}
-		empty := room.host == nil && len(room.viewers) == 0
+		empty = room.host == nil && len(room.viewers) == 0
+		if empty && h.rooms[sessionID] == room {
+			delete(h.rooms, sessionID)
+		}
 		room.mu.Unlock()
+		h.roomsMu.Unlock()
 
 		if empty {
 			h.presenceUC.SetSessionViewers(sessionID, nil)
-			h.roomsMu.Lock()
-			delete(h.rooms, sessionID)
-			h.roomsMu.Unlock()
-		} else {
+		} else if shouldBcast {
 			broadcastState()
 		}
 	}()

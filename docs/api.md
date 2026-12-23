@@ -53,20 +53,22 @@ This document serves as the single source of truth for all OpenTermius Gateway R
 | `terminal_resize` | Resize active SSH channel window or Local PTY dimensions |
 | `terminal_close` | Close and disconnect active SSH or Local PTY session |
 | `ssh_trust_host_key` | Reset/trust updated server host key in local known hosts |
+| `ssh_kbd_interactive_respond` | Respond to (or cancel) a live 2FA/OTP keyboard-interactive SSH auth prompt |
 | `ssh_generate_keypair` | Generate real Ed25519 or RSA-4096 OpenSSH keypair |
 | `tunnel_start` | Start native SSH local (`-L`) or dynamic SOCKS5 (`-D`) tunnel |
 | `tunnel_stop` | Stop an active native SSH tunnel listener |
+| `tunnel_list_active` | List IDs of currently running native SSH tunnels |
 | `sftp_list` | List directory entries on remote host via native `russh-sftp` |
 | `sftp_mkdir` | Create directory on remote host via native `russh-sftp` |
 | `sftp_delete` | Delete file or directory on remote host via native `russh-sftp` |
 | `sftp_rename` | Rename or move file/directory on remote host via native `russh-sftp` |
-| `sftp_read_bytes` | Read/download file bytes from remote host via native `russh-sftp` |
+| `sftp_read_bytes` | Read/download raw binary file bytes (`tauri::ipc::Response`) from remote host via native `russh-sftp` |
 | `sftp_write_bytes` | Write/upload file bytes to remote host via native `russh-sftp` |
 | `local_fs_list` | List local device filesystem directory |
 | `local_fs_mkdir` | Create directory on local device filesystem |
 | `local_fs_delete` | Delete file or directory on local device filesystem |
 | `local_fs_rename` | Rename or move file/directory on local device filesystem |
-| `local_fs_read_bytes` | Read file bytes from local device filesystem |
+| `local_fs_read_bytes` | Read raw binary file bytes (`tauri::ipc::Response`) from local device filesystem |
 | `local_fs_write_bytes` | Write file bytes to local device filesystem |
 
 ---

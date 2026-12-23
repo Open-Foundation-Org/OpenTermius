@@ -19,6 +19,9 @@ func NewUserRepository(pool *pgxpool.Pool) *UserRepository {
 }
 
 func (r *UserRepository) Create(ctx context.Context, u *domain.User) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	role := u.Role
 	if role == "" {
 		role = "user"
@@ -32,6 +35,9 @@ func (r *UserRepository) Create(ctx context.Context, u *domain.User) error {
 }
 
 func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT id, email, password_hash, name, role, created_at, updated_at
 		FROM users
@@ -51,6 +57,9 @@ func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Use
 }
 
 func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT id, email, password_hash, name, role, created_at, updated_at
 		FROM users
@@ -70,6 +79,9 @@ func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*domain.
 }
 
 func (r *UserRepository) ListAll(ctx context.Context) ([]domain.User, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT id, email, password_hash, name, role, created_at, updated_at
 		FROM users
@@ -93,6 +105,9 @@ func (r *UserRepository) ListAll(ctx context.Context) ([]domain.User, error) {
 }
 
 func (r *UserRepository) Update(ctx context.Context, u *domain.User) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		UPDATE users
 		SET email = $1, password_hash = $2, name = $3, role = $4, updated_at = $5
@@ -109,6 +124,9 @@ func (r *UserRepository) Update(ctx context.Context, u *domain.User) error {
 }
 
 func (r *UserRepository) Delete(ctx context.Context, id uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `DELETE FROM users WHERE id = $1`
 	tag, err := r.pool.Exec(ctx, query, id)
 	if err != nil {

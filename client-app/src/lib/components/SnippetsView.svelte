@@ -155,10 +155,6 @@
       loadSnippets();
     }
   });
-
-  onMount(() => {
-    loadSnippets();
-  });
 </script>
 
 <div class="h-full overflow-y-auto p-4 sm:p-6 space-y-4 sm:space-y-6">

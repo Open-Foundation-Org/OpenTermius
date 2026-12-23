@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/opentermius/opentermius/internal/domain"
@@ -74,7 +75,8 @@ func (h *SMTPHandler) TestSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.smtpUC.SendTestEmail(r.Context(), req.ToEmail); err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		log.Printf("SMTP test email failed: %v", err)
+		writeJSONError(w, http.StatusBadGateway, "failed to send test email; check SMTP server configuration and logs")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})

@@ -36,6 +36,10 @@
     onSplitRight?: () => void;
     onSplitDown?: () => void;
     onClosePane?: () => void;
+    onUpdateHostCredentials?: (
+      hostId: string,
+      creds: { username?: string; authType?: 'password' | 'key'; password?: string; privateKey?: string; passphrase?: string }
+    ) => void | Promise<void>;
   }
 
   let {
@@ -51,7 +55,8 @@
     onToggleFocus,
     onSplitRight,
     onSplitDown,
-    onClosePane
+    onClosePane,
+    onUpdateHostCredentials
   }: Props = $props();
 
   const activeSessionId = $derived(sessionId || hostId);
@@ -64,10 +69,128 @@
 
   let unlistenData: (() => void) | null = null;
   let unlistenExit: (() => void) | null = null;
+  let unlistenProgress: (() => void) | null = null;
+  let unlistenKbdAuth: (() => void) | null = null;
 
-  // 4 UI States
+  let destroyed = false;
+  let cachedInvoke: ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>) | null = null;
+  async function getInvoke() {
+    if (!cachedInvoke) {
+      const mod = await import('@tauri-apps/api/core');
+      cachedInvoke = mod.invoke;
+    }
+    return cachedInvoke;
+  }
+
+  // 4 UI States + Termius-parity SSH UX state
   let connectionState = $state<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting');
   let errorMessage = $state<string | null>(null);
+  let rawErrorDetail = $state<string>('');
+  let progressMessage = $state<string>('');
+  let connectionLogs = $state<string[]>([]);
+  let showVerboseLogs = $state(false);
+
+  // Interactive Auth Prompt (Gap 1)
+  let showAuthPrompt = $state(false);
+  let authPromptMode = $state<'password' | 'passphrase'>('password');
+  let authPromptUser = $state('');
+  let authPromptSecret = $state('');
+  let authPromptSave = $state(false);
+  let authOverride = $state<{ username?: string; password?: string; passphrase?: string } | null>(null);
+
+  // 2FA / Keyboard-Interactive Prompt (Gap 2)
+  let kbdPrompt = $state<{
+    prompt_id: string;
+    name: string;
+    instructions: string;
+    prompts: Array<{ text: string; echo: boolean }>;
+  } | null>(null);
+  let kbdAnswers = $state<string[]>([]);
+
+  // Disconnected Banner & Auto-Reconnect (Gap 5)
+  let autoReconnectEnabled = $state(true);
+  let reconnectAttempt = $state(0);
+  let reconnectCountdown = $state(0);
+  let reconnectTimer: ReturnType<typeof setInterval> | null = null;
+  const MAX_RECONNECT_ATTEMPTS = 3;
+  const RECONNECT_DELAYS = [3, 6, 12];
+
+  function addConnLog(msg: string) {
+    const ts = new Date().toLocaleTimeString([], { hour12: false });
+    connectionLogs = [...connectionLogs.slice(-49), `[${ts}] ${msg}`];
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearInterval(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnectCountdown = 0;
+  }
+
+  function scheduleAutoReconnect() {
+    clearReconnectTimer();
+    if (!autoReconnectEnabled || remoteConfig || isSerial || destroyed || reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+      return;
+    }
+    const delaySec = RECONNECT_DELAYS[Math.min(reconnectAttempt, RECONNECT_DELAYS.length - 1)];
+    reconnectCountdown = delaySec;
+    reconnectTimer = setInterval(() => {
+      reconnectCountdown -= 1;
+      if (reconnectCountdown <= 0) {
+        clearReconnectTimer();
+        reconnectAttempt += 1;
+        addConnLog(`Auto-reconnecting (attempt ${reconnectAttempt}/${MAX_RECONNECT_ATTEMPTS})...`);
+        handleReconnect();
+      }
+    }, 1000);
+  }
+
+  function classifyError(raw: string): { title: string; hint: string } {
+    if (raw.includes('HOST_KEY_MISMATCH')) {
+      return { title: 'Host Key Changed (Warning)', hint: 'The remote server fingerprint changed. Verify before trusting.' };
+    }
+    if (raw.includes('SSH_PASSPHRASE_REQUIRED')) {
+      return { title: 'Private Key Passphrase Required', hint: 'Enter the passphrase to unlock your SSH private key.' };
+    }
+    if (raw.includes('SSH_AUTH_FAILED')) {
+      return { title: 'Authentication Failed', hint: 'Username, password, or SSH key was rejected by the server.' };
+    }
+    if (raw.includes('SSH_DNS_ERROR')) {
+      return { title: 'Hostname Not Resolved', hint: 'Check the host address and your DNS / network settings.' };
+    }
+    if (raw.includes('SSH_CONNECTION_REFUSED')) {
+      return { title: 'Connection Refused', hint: 'Verify the SSH server is running and listening on this port.' };
+    }
+    if (raw.includes('SSH_TIMEOUT')) {
+      return { title: 'Connection Timed Out', hint: 'Check firewall rules, VPN, or Bastion/Jump Host connectivity.' };
+    }
+    if (raw.includes('SSH_HOST_UNREACHABLE')) {
+      return { title: 'Host Unreachable', hint: 'Verify network route or Local Network permissions on macOS/iOS.' };
+    }
+    return { title: 'Connection Error', hint: 'Review the error details or verbose logs below.' };
+  }
+
+  async function submitKbdPrompt(cancel = false) {
+    if (!kbdPrompt) return;
+    const pid = kbdPrompt.prompt_id;
+    const answers = cancel ? null : kbdAnswers;
+    kbdPrompt = null;
+    kbdAnswers = [];
+    await api.sshKbdInteractiveRespond(pid, answers).catch(() => {});
+  }
+
+  async function submitAuthPrompt(e: SubmitEvent) {
+    e.preventDefault();
+    const user = authPromptUser.trim() || config?.username || 'root';
+    if (authPromptMode === 'passphrase') {
+      authOverride = { username: user, passphrase: authPromptSecret };
+    } else {
+      authOverride = { username: user, password: authPromptSecret };
+    }
+    showAuthPrompt = false;
+    await connectNative(authPromptSave);
+  }
   let showAccessoryBar = $state(true);
   let isMoreMenuOpen = $state(false);
   let dockTop = $state<boolean>(
@@ -222,9 +345,15 @@
   }
 
   async function startHostRelay() {
-    if (remoteConfig || (relayWs && relayWs.readyState <= WebSocket.OPEN)) return;
-    const url = await api.resolveRelayWsUrl(activeSessionId, 'host');
-    if (remoteConfig || (relayWs && relayWs.readyState <= WebSocket.OPEN)) return;
+    if (remoteConfig || destroyed || (relayWs && relayWs.readyState <= WebSocket.OPEN)) return;
+    let url: string;
+    try {
+      url = await api.resolveRelayWsUrl(activeSessionId, 'host');
+    } catch (err) {
+      toast.error(err, 'Failed to start remote relay');
+      return;
+    }
+    if (remoteConfig || destroyed || (relayWs && relayWs.readyState <= WebSocket.OPEN)) return;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
@@ -238,7 +367,7 @@
       }
       if (ev.data instanceof ArrayBuffer) {
         queueDecryptedRelayReceive(ev.data, (text) => {
-          import('@tauri-apps/api/core').then(({ invoke }) => {
+          getInvoke().then((invoke) => {
             invoke('terminal_write', { sessionId: activeSessionId, data: text }).catch(() => {});
           });
         });
@@ -255,12 +384,21 @@
   }
 
   async function connectRemoteViewer() {
-    if (!remoteConfig) return;
+    if (!remoteConfig || destroyed) return;
     connectionState = 'connecting';
     errorMessage = null;
     term?.writeln(`\x1b[1;36mJoining E2EE remote session (${remoteConfig.mode === 'control' ? 'Read-Write' : 'View-Only'})...\x1b[0m\r\n`);
 
-    const url = await api.resolveRelayWsUrl(remoteConfig.sessionId, 'viewer', remoteConfig.requestId);
+    let url: string;
+    try {
+      url = await api.resolveRelayWsUrl(remoteConfig.sessionId, 'viewer', remoteConfig.requestId);
+    } catch (err) {
+      if (destroyed) return;
+      connectionState = 'error';
+      errorMessage = formatErrorMessage(err, 'Failed to obtain relay ticket');
+      return;
+    }
+    if (destroyed) return;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
@@ -550,7 +688,7 @@
         relayWs.send(JSON.stringify({ type: 'typing' }));
       }
     }
-    import('@tauri-apps/api/core').then(({ invoke }) => {
+    getInvoke().then((invoke) => {
       invoke('terminal_write', { sessionId: activeSessionId, data }).catch(() => {});
     });
   }
@@ -621,40 +759,82 @@
 
   let connSeq = 0;
 
-  async function connectNative() {
+  async function connectNative(saveOverride = false) {
+    if (destroyed) return;
+    clearReconnectTimer();
     const mySeq = ++connSeq;
     connectionState = 'connecting';
     errorMessage = null;
+    rawErrorDetail = '';
+    showAuthPrompt = false;
+    kbdPrompt = null;
+    progressMessage = isSerial ? 'Opening serial console...' : config?.address ? 'Initializing SSH connection...' : 'Opening local shell...';
+    connectionLogs = [];
+    addConnLog(progressMessage);
+
+    const effUser = authOverride?.username ?? config?.username ?? 'root';
+    const effPassword = authOverride?.password ?? config?.password;
+    const effPassphrase = authOverride?.passphrase ?? config?.passphrase;
 
     if (isSerial) {
       const targetPort = config?.serialPort || config?.address || '';
       const baud = config?.baudRate || config?.port || 9600;
       term?.writeln(`\x1b[1;36mOpening serial port ${targetPort} at ${baud} baud...\x1b[0m\r\n`);
     } else if (config?.address) {
-      term?.writeln(`\x1b[1;36mConnecting to ${config.username ? config.username + '@' : ''}${config.address}:${config.port || 22}...\x1b[0m\r\n`);
+      term?.writeln(`\x1b[1;36mConnecting to ${effUser ? effUser + '@' : ''}${config.address}:${config.port || 22}...\x1b[0m\r\n`);
     }
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const invoke = await getInvoke();
       const { listen } = await import('@tauri-apps/api/event');
+      if (destroyed || mySeq !== connSeq) return;
 
       unlistenData?.();
       unlistenExit?.();
+      unlistenProgress?.();
+      unlistenKbdAuth?.();
 
-      unlistenData = await listen<string>(`terminal-data:${activeSessionId}`, (event) => {
-        if (mySeq !== connSeq) return;
+      const dUnsub = await listen<string>(`terminal-data:${activeSessionId}`, (event) => {
+        if (destroyed || mySeq !== connSeq) return;
         term?.write(event.payload);
         if (relayWs && relayWs.readyState === WebSocket.OPEN && isRelaySharing) {
           queueEncryptedRelaySend(event.payload);
         }
       });
+      if (destroyed || mySeq !== connSeq) { dUnsub(); return; }
+      unlistenData = dUnsub;
 
-      unlistenExit = await listen(`terminal-exit:${activeSessionId}`, () => {
-        if (mySeq !== connSeq) return;
+      const eUnsub = await listen(`terminal-exit:${activeSessionId}`, () => {
+        if (destroyed || mySeq !== connSeq) return;
         connectionState = 'disconnected';
         term?.writeln('\r\n\x1b[1;31mSession disconnected.\x1b[0m\r\n');
         invoke('terminal_close', { sessionId: activeSessionId }).catch(() => {});
+        scheduleAutoReconnect();
       });
+      if (destroyed || mySeq !== connSeq) { eUnsub(); return; }
+      unlistenExit = eUnsub;
+
+      const pUnsub = await listen<{ step: string; message: string }>(`ssh-connect-progress:${activeSessionId}`, (event) => {
+        if (destroyed || mySeq !== connSeq) return;
+        progressMessage = event.payload.message;
+        addConnLog(`[${event.payload.step}] ${event.payload.message}`);
+      });
+      if (destroyed || mySeq !== connSeq) { pUnsub(); return; }
+      unlistenProgress = pUnsub;
+
+      const kUnsub = await listen<{
+        prompt_id: string;
+        name: string;
+        instructions: string;
+        prompts: Array<{ text: string; echo: boolean }>;
+      }>(`ssh-kbd-interactive:${activeSessionId}`, (event) => {
+        if (destroyed || mySeq !== connSeq) return;
+        addConnLog(`Interactive prompt received (${event.payload.prompts.length} field${event.payload.prompts.length === 1 ? '' : 's'})`);
+        kbdAnswers = event.payload.prompts.map(() => '');
+        kbdPrompt = event.payload;
+      });
+      if (destroyed || mySeq !== connSeq) { kUnsub(); return; }
+      unlistenKbdAuth = kUnsub;
 
       const cols = term?.cols && term.cols > 0 ? term.cols : 80;
       const rows = term?.rows && term.rows > 0 ? term.rows : 24;
@@ -665,10 +845,22 @@
           connection_type: config?.connectionType || 'ssh',
           host: config?.address,
           port: config?.port || 22,
-          username: config?.username,
-          password: config?.password,
+          username: effUser,
+          password: effPassword,
           private_key: config?.privateKey,
-          passphrase: config?.passphrase,
+          passphrase: effPassphrase,
+          use_ssh_agent: Boolean(config?.useSshAgent),
+          jump_host: config?.jumpHost
+            ? {
+                host: config.jumpHost.host,
+                port: config.jumpHost.port || 22,
+                username: config.jumpHost.username,
+                password: config.jumpHost.password,
+                private_key: config.jumpHost.privateKey,
+                passphrase: config.jumpHost.passphrase,
+                use_ssh_agent: Boolean(config.jumpHost.useSshAgent)
+              }
+            : null,
           serial_port: config?.serialPort || (isSerial ? config?.address : undefined),
           baud_rate: config?.baudRate || (isSerial ? config?.port : undefined),
           data_bits: config?.dataBits,
@@ -680,10 +872,25 @@
         }
       });
 
+      if (saveOverride && authOverride && onUpdateHostCredentials && hostId) {
+        await onUpdateHostCredentials(hostId, {
+          username: authOverride.username,
+          password: authOverride.password,
+          passphrase: authOverride.passphrase,
+          authType: authOverride.passphrase ? 'key' : config?.authType || 'password'
+        });
+      }
+
+      if (destroyed || mySeq !== connSeq) return;
+      reconnectAttempt = 0;
       connectionState = 'connected';
+      addConnLog('Session connected.');
       recordSessionLog();
     } catch (err: unknown) {
+      if (destroyed || mySeq !== connSeq) return;
       const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      rawErrorDetail = rawMsg;
+      addConnLog(`ERROR: ${rawMsg}`);
       const prompt = toast.confirmHostKey(rawMsg);
       if (prompt) {
         const trusted = await prompt;
@@ -695,6 +902,12 @@
         errorMessage = 'Connection cancelled: host key was not trusted.';
         term?.writeln('\r\n\x1b[1;33mHost key verification cancelled.\x1b[0m\r\n');
         return;
+      }
+      if (!isSerial && config?.address && (rawMsg.includes('SSH_AUTH_FAILED') || rawMsg.includes('SSH_PASSPHRASE_REQUIRED'))) {
+        authPromptMode = rawMsg.includes('SSH_PASSPHRASE_REQUIRED') ? 'passphrase' : 'password';
+        authPromptUser = effUser;
+        authPromptSecret = '';
+        showAuthPrompt = true;
       }
       connectionState = 'error';
       errorMessage = formatErrorMessage(err, 'Failed to start terminal session');
@@ -781,7 +994,7 @@
 
     term.onResize(({ cols, rows }) => {
       if (remoteConfig || cols < 10 || rows < 3) return;
-      import('@tauri-apps/api/core').then(({ invoke }) => {
+      getInvoke().then((invoke) => {
         invoke('terminal_resize', { sessionId: activeSessionId, cols, rows }).catch(() => {});
       });
     });
@@ -884,7 +1097,17 @@
       connectNative();
     }
 
+    const handleOnline = () => {
+      if (connectionState === 'disconnected' && !remoteConfig && !isSerial) {
+        reconnectAttempt = 0;
+        handleReconnect();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
+      if (lpTimer) clearTimeout(lpTimer);
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('opentermius:run-snippet', handleSnippetEvent);
       window.removeEventListener('opentermius:start-relay', handleStartRelayEvent);
       window.removeEventListener('opentermius:terminal-action', handleTerminalActionEvent);
@@ -896,16 +1119,24 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    clearReconnectTimer();
     stopKeyRepeat();
     stopRelay();
+    if (kbdPrompt) {
+      void api.sshKbdInteractiveRespond(kbdPrompt.prompt_id, null).catch(() => {});
+      kbdPrompt = null;
+    }
     finalizeSessionLog();
     if (!remoteConfig) {
-      import('@tauri-apps/api/core').then(({ invoke }) => {
+      getInvoke().then((invoke) => {
         invoke('terminal_close', { sessionId: activeSessionId }).catch(() => {});
       });
     }
     unlistenData?.();
     unlistenExit?.();
+    unlistenProgress?.();
+    unlistenKbdAuth?.();
     resizeObserver?.disconnect();
     term?.dispose();
   });
@@ -915,11 +1146,17 @@
   }
 
   function handleReconnect() {
-    import('@tauri-apps/api/core')
-      .then(({ invoke }) => invoke('terminal_close', { sessionId: activeSessionId }))
+    clearReconnectTimer();
+    if (remoteConfig) {
+      stopRelay();
+      void connectRemoteViewer();
+      return;
+    }
+    getInvoke()
+      .then((invoke) => invoke('terminal_close', { sessionId: activeSessionId }))
       .catch(() => {})
       .finally(() => {
-        connectNative();
+        void connectNative();
       });
   }
 </script>
@@ -1190,34 +1427,152 @@
   <!-- Terminal Connection States & xterm Mount Area -->
   <div class="relative flex-1 min-h-0 overflow-hidden p-1.5 sm:p-2">
     {#if connectionState === 'connecting'}
-      <div class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0a0a0c]/80 backdrop-blur-xs gap-3">
+      <div class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0a0a0c]/85 backdrop-blur-xs gap-3 px-6 text-center">
         <RefreshCw class="h-6 w-6 animate-spin text-emerald-400" />
-        <p class="text-xs font-medium text-neutral-300">
-          {isSerial ? 'Opening serial console...' : config?.address ? 'Initiating native SSH connection...' : 'Opening local terminal shell...'}
+        <p class="text-xs font-medium text-neutral-200">
+          {progressMessage || (isSerial ? 'Opening serial console...' : config?.address ? 'Initiating native SSH connection...' : 'Opening local terminal shell...')}
         </p>
+        {#if kbdPrompt}
+          <form
+            onsubmit={(e) => { e.preventDefault(); submitKbdPrompt(false); }}
+            class="w-full max-w-sm rounded-2xl border border-amber-500/40 bg-[#12121b] p-4 text-left space-y-3 shadow-2xl"
+          >
+            <div class="space-y-1">
+              <h4 class="text-xs font-bold text-amber-300">{kbdPrompt.name || 'Verification Required'}</h4>
+              {#if kbdPrompt.instructions}
+                <p class="text-[11px] text-neutral-400 whitespace-pre-wrap">{kbdPrompt.instructions}</p>
+              {/if}
+            </div>
+            {#each kbdPrompt.prompts as p, idx (idx)}
+              <div class="space-y-1">
+                <label for="kbd-prompt-{idx}" class="block text-[11px] text-neutral-300">{p.text || 'Response'}</label>
+                <input
+                  id="kbd-prompt-{idx}"
+                  type={p.echo ? 'text' : 'password'}
+                  bind:value={kbdAnswers[idx]}
+                  class="w-full rounded-lg border border-[#2a2a3e] bg-[#0a0a10] px-3 py-2 text-xs text-white outline-none focus:border-amber-400"
+                  autocomplete="one-time-code"
+                />
+              </div>
+            {/each}
+            <div class="flex justify-end gap-2 pt-1">
+              <button type="button" onclick={() => submitKbdPrompt(true)} class="rounded-lg bg-[#222230] px-3 py-1.5 text-xs text-neutral-300 hover:bg-[#2c2c3d]">Cancel</button>
+              <button type="submit" class="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500">Submit</button>
+            </div>
+          </form>
+        {/if}
+      </div>
+    {:else if connectionState === 'disconnected'}
+      <div class="absolute top-2 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-[#14141e]/95 px-3.5 py-2 text-xs text-amber-200 shadow-xl backdrop-blur-sm">
+        <AlertCircle class="h-4 w-4 text-amber-400 shrink-0" />
+        <span>
+          Connection lost{reconnectCountdown > 0 ? ` — reconnecting in ${reconnectCountdown}s...` : ''}
+        </span>
+        <button
+          type="button"
+          onclick={() => { reconnectAttempt = 0; handleReconnect(); }}
+          class="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 transition cursor-pointer"
+        >
+          Reconnect Now
+        </button>
+        {#if !remoteConfig && !isSerial}
+          <label class="flex items-center gap-1 text-[10px] text-neutral-300 cursor-pointer">
+            <input type="checkbox" bind:checked={autoReconnectEnabled} class="accent-amber-500" />
+            Auto
+          </label>
+        {/if}
       </div>
     {:else if connectionState === 'error'}
-      <div class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0a0a0c]/90 p-6">
-        <div class="max-w-md rounded-2xl border border-rose-500/30 bg-rose-950/20 p-5 text-center space-y-3">
+      {@const cls = classifyError(rawErrorDetail || errorMessage || '')}
+      <div class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0a0a0c]/92 p-4 overflow-y-auto">
+        <div class="w-full max-w-md rounded-2xl border border-rose-500/30 bg-[#141016] p-5 text-center space-y-3 shadow-2xl">
           <AlertCircle class="h-8 w-8 text-rose-400 mx-auto" />
-          <h4 class="text-sm font-bold text-white">Connection Error</h4>
-          <p class="text-xs text-rose-300">{errorMessage}</p>
+          <h4 class="text-sm font-bold text-white">{cls.title}</h4>
+          <p class="text-[11px] text-neutral-400">{cls.hint}</p>
+          <p class="text-xs text-rose-300 break-words">{errorMessage}</p>
+
+          {#if showAuthPrompt}
+            <form onsubmit={submitAuthPrompt} class="text-left space-y-2.5 rounded-xl border border-[#2a2234] bg-[#0c0a10] p-3">
+              <div>
+                <label for="auth-retry-user" class="block text-[11px] text-neutral-400 mb-1">Username</label>
+                <input
+                  id="auth-retry-user"
+                  type="text"
+                  bind:value={authPromptUser}
+                  class="w-full rounded-lg border border-[#2a2a3e] bg-[#0a0a12] px-3 py-1.5 text-xs text-white outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label for="auth-retry-secret" class="block text-[11px] text-neutral-400 mb-1">
+                  {authPromptMode === 'passphrase' ? 'Private Key Passphrase' : 'Password'}
+                </label>
+                <input
+                  id="auth-retry-secret"
+                  type="password"
+                  bind:value={authPromptSecret}
+                  placeholder={authPromptMode === 'passphrase' ? 'Enter passphrase' : 'Enter SSH password'}
+                  class="w-full rounded-lg border border-[#2a2a3e] bg-[#0a0a12] px-3 py-1.5 text-xs text-white outline-none focus:border-emerald-500"
+                />
+              </div>
+              {#if onUpdateHostCredentials && hostId}
+                <label class="flex items-center gap-2 text-[11px] text-neutral-300 cursor-pointer">
+                  <input type="checkbox" bind:checked={authPromptSave} class="accent-emerald-500" />
+                  Save credentials to host
+                </label>
+              {/if}
+              <button
+                type="submit"
+                class="w-full rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition cursor-pointer"
+              >
+                Authenticate & Connect
+              </button>
+            </form>
+          {/if}
+
           <div class="flex flex-wrap items-center justify-center gap-2">
-            {#if errorMessage?.includes('HOST_KEY_MISMATCH')}
+            {#if (rawErrorDetail || errorMessage || '').includes('HOST_KEY_MISMATCH')}
               <button
                 onclick={handleTrustHostKey}
-                class="rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 transition"
+                class="rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 transition cursor-pointer"
               >
                 Trust New Key & Reconnect
               </button>
             {/if}
+            {#if !isSerial && config?.address && !showAuthPrompt}
+              <button
+                onclick={() => {
+                  authPromptMode = 'password';
+                  authPromptUser = authOverride?.username ?? config?.username ?? 'root';
+                  authPromptSecret = '';
+                  showAuthPrompt = true;
+                }}
+                class="rounded-lg bg-[#252536] px-3 py-1.5 text-xs font-semibold text-neutral-200 hover:bg-[#303046] transition cursor-pointer"
+              >
+                Change Credentials
+              </button>
+            {/if}
             <button
               onclick={handleReconnect}
-              class="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 transition"
+              class="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 transition cursor-pointer"
             >
               Retry Connection
             </button>
           </div>
+
+          {#if connectionLogs.length > 0}
+            <div class="pt-1 text-left">
+              <button
+                type="button"
+                onclick={() => (showVerboseLogs = !showVerboseLogs)}
+                class="text-[11px] text-neutral-400 hover:text-neutral-200 underline cursor-pointer"
+              >
+                {showVerboseLogs ? 'Hide Verbose Logs' : 'Show Verbose Logs'}
+              </button>
+              {#if showVerboseLogs}
+                <pre class="mt-2 max-h-36 overflow-y-auto rounded-lg border border-[#222230] bg-[#08080c] p-2 font-mono text-[10px] text-neutral-400 whitespace-pre-wrap">{connectionLogs.join('\n')}</pre>
+              {/if}
+            </div>
+          {/if}
         </div>
       </div>
     {/if}

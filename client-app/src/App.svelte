@@ -25,7 +25,12 @@
     type DevicePresence,
     type RemoteRequest
   } from './lib/api/client';
-  import { encryptVaultPayload, decryptVaultPayload } from './lib/crypto/vault';
+  import {
+    encryptVaultPayload,
+    decryptVaultPayload,
+    generateRandomVaultKey,
+    clearCryptoKeyCache
+  } from './lib/crypto/vault';
   import { nativeStore } from './lib/storage/nativeStore';
   import {
     Plus,
@@ -414,7 +419,7 @@
         const initialVault = await api.createVault(
           'Personal Cloud Vault',
           'personal',
-          'initial-master-vault-key-aes-256'
+          generateRandomVaultKey()
         );
         vaults = [initialVault, ...vaults];
       }
@@ -443,16 +448,20 @@
   }
 
   let lastHostsFingerprint = '';
+  let hostsLoadSeq = 0;
 
   async function loadHosts(silent = false) {
     if (!activeVault) return;
+    const mySeq = ++hostsLoadSeq;
+    const targetVault = activeVault;
     try {
       const [items, identityItems, keyItems] = await Promise.all([
-        api.getVaultItems(activeVault.id, 'host'),
-        api.getVaultItems(activeVault.id, 'identity').catch(() => []),
-        api.getVaultItems(activeVault.id, 'key').catch(() => [])
+        api.getVaultItems(targetVault.id, 'host'),
+        api.getVaultItems(targetVault.id, 'identity').catch(() => []),
+        api.getVaultItems(targetVault.id, 'key').catch(() => [])
       ]);
-      const fingerprint = `${activeVault.id}|${items.map((i) => `${i.id}:${i.version}:${i.updated_at}:${i.label}`).join(',')}|${identityItems.map((i) => `${i.id}:${i.version}:${i.updated_at}`).join(',')}|${keyItems.map((i) => `${i.id}:${i.version}:${i.updated_at}`).join(',')}`;
+      if (mySeq !== hostsLoadSeq || activeVault?.id !== targetVault.id) return;
+      const fingerprint = `${targetVault.id}|${items.map((i) => `${i.id}:${i.version}:${i.updated_at}:${i.label}`).join(',')}|${identityItems.map((i) => `${i.id}:${i.version}:${i.updated_at}`).join(',')}|${keyItems.map((i) => `${i.id}:${i.version}:${i.updated_at}`).join(',')}`;
       if (silent && fingerprint === lastHostsFingerprint && (hosts.length > 0 || items.length === 0)) {
         return;
       }
@@ -471,7 +480,7 @@
           const parsedKey = await decryptVaultPayload<any>(
             kItem.ciphertext,
             kItem.nonce,
-            activeVault?.encrypted_key
+            targetVault.encrypted_key
           );
           if (parsedKey) keyMap.set(kItem.id, parsedKey);
         })
@@ -483,18 +492,18 @@
           const parsedId = await decryptVaultPayload<any>(
             idItem.ciphertext,
             idItem.nonce,
-            activeVault?.encrypted_key
+            targetVault.encrypted_key
           );
           if (parsedId) identityMap.set(idItem.id, parsedId);
         })
       );
 
-      hosts = await Promise.all(
+      const decryptedHosts = await Promise.all(
         items.map(async (item) => {
           const parsed = await decryptVaultPayload<any>(
             item.ciphertext,
             item.nonce,
-            activeVault?.encrypted_key
+            targetVault.encrypted_key
           );
           const linkedId = parsed?.identityId ? identityMap.get(parsed.identityId) : null;
           const resolvedKeyId = linkedId?.keyId || parsed?.keyId || '';
@@ -528,6 +537,8 @@
               resolvedAuthType === 'key'
                 ? (linkedKey ? linkedKey.passphrase || '' : (linkedId ? linkedId.passphrase || '' : parsed?.passphrase || ''))
                 : '',
+            jumpHostId: parsed?.jumpHostId || parsed?.jump_host_id || '',
+            useSshAgent: Boolean(parsed?.useSshAgent || parsed?.use_ssh_agent),
             tags: parsed?.tags || [],
             group: parsed?.group || 'Default',
             useMosh: !!parsed?.useMosh,
@@ -536,6 +547,8 @@
         })
       );
 
+      if (mySeq !== hostsLoadSeq || activeVault?.id !== targetVault.id) return;
+      hosts = decryptedHosts;
       loadState = 'success';
     } catch (err: unknown) {
       if (silent && hosts.length > 0) return;
@@ -584,6 +597,15 @@
 
   function handleSignOut() {
     api.clearToken();
+    clearCryptoKeyCache();
+    hosts = [];
+    vaults = [];
+    activeVault = null;
+    currentUserId = '';
+    lastHostsFingerprint = '';
+    terminalStore.tabs = [];
+    terminalStore.activeTabId = null;
+    terminalStore.closeSplit();
     isAuthenticated = false;
     connectionChoice = 'select';
   }
@@ -624,6 +646,8 @@
         password: hostData.password,
         privateKey: hostData.privateKey,
         passphrase: hostData.passphrase,
+        jumpHostId: hostData.jumpHostId || '',
+        useSshAgent: Boolean(hostData.useSshAgent),
         tags: hostData.tags,
         group: hostData.group,
         useMosh: hostData.useMosh
@@ -717,9 +741,11 @@
     const targetHost = movingHost;
     const sourceVault = activeVault;
     if (!targetHost || !sourceVault) return;
+    const targetVault = vaults.find((v) => v.id === targetVaultId);
+    let moved = false;
     try {
       await api.moveVaultItem(sourceVault.id, targetHost.id, targetVaultId);
-      const targetVault = vaults.find((v) => v.id === targetVaultId);
+      moved = true;
       if (targetVault && targetVault.encrypted_key !== sourceVault.encrypted_key) {
         const payload = {
           connectionType: targetHost.connectionType || 'ssh',
@@ -738,6 +764,8 @@
           password: targetHost.password,
           privateKey: targetHost.privateKey,
           passphrase: targetHost.passphrase,
+          jumpHostId: targetHost.jumpHostId || '',
+          useSshAgent: Boolean(targetHost.useSshAgent),
           tags: targetHost.tags,
           group: targetHost.group,
           useMosh: targetHost.useMosh
@@ -756,12 +784,51 @@
       const targetVaultName = targetVault?.name || 'target vault';
       toast.success(`Transferred "${targetHost.label}" to ${targetVaultName}.`);
     } catch (err: unknown) {
+      if (moved) {
+        // Attempt rollback so target vault does not retain unreadable ciphertext
+        await api.moveVaultItem(targetVaultId, targetHost.id, sourceVault.id).catch(() => {});
+      }
       toast.error(err, 'Failed to move host to vault');
     }
   }
 
   function toggleFolder(folder: string) {
     collapsedFolders[folder] = !collapsedFolders[folder];
+  }
+
+  function resolveJumpHost(host: any) {
+    if (!host?.jumpHostId || host.jumpHostId === host.id) return undefined;
+    const j = hosts.find((h) => h.id === host.jumpHostId && h.connectionType !== 'serial');
+    if (!j) return undefined;
+    return {
+      host: j.address,
+      port: j.port || 22,
+      username: j.username || 'root',
+      password: j.authType === 'key' ? '' : j.password || '',
+      privateKey: j.authType === 'key' ? j.privateKey || '' : '',
+      passphrase: j.authType === 'key' ? j.passphrase || '' : '',
+      useSshAgent: Boolean(j.useSshAgent)
+    };
+  }
+
+  async function handleUpdateHostCredentials(
+    hostId: string,
+    creds: { username?: string; authType?: 'password' | 'key'; password?: string; privateKey?: string; passphrase?: string }
+  ) {
+    const target = hosts.find((h) => h.id === hostId);
+    if (!target || !activeVault) return;
+    const updated = {
+      ...target,
+      username: creds.username ?? target.username,
+      authType: creds.authType ?? target.authType,
+      password: creds.password ?? target.password,
+      privateKey: creds.privateKey ?? target.privateKey,
+      passphrase: creds.passphrase ?? target.passphrase
+    };
+    const ok = await handleSaveHost(updated);
+    if (ok) {
+      toast.success(`Saved updated credentials for "${target.label}".`);
+    }
   }
 
   function handleConnect(host: any) {
@@ -783,7 +850,9 @@
         authType: host.authType,
         password: host.authType === 'key' ? '' : host.password,
         privateKey: host.authType === 'key' ? host.privateKey : '',
-        passphrase: host.authType === 'key' ? host.passphrase : ''
+        passphrase: host.authType === 'key' ? host.passphrase : '',
+        useSshAgent: Boolean(host.useSshAgent),
+        jumpHost: isSerial ? undefined : resolveJumpHost(host)
       },
       { vaultId: activeVault?.id, vaultName: activeVault?.name }
     );
@@ -1062,7 +1131,7 @@
         const personal = await api.createVault(
           'Personal Cloud Vault',
           'personal',
-          'initial-master-vault-key-aes-256'
+          generateRandomVaultKey()
         );
         latestVaults = [personal, ...latestVaults];
       }
@@ -1088,7 +1157,7 @@
     (window as any).AndroidClipboard?.setKeepAliveSessions?.(count);
   });
 
-  const APP_VERSION = '0.8.1';
+  const APP_VERSION = '0.9.0';
   type DesktopUpdate = Awaited<ReturnType<typeof import('@tauri-apps/plugin-updater').check>>;
   let availableUpdate = $state<DesktopUpdate | null>(null);
   let releaseFallback = $state<{ version: string; url: string } | null>(null);
@@ -2026,6 +2095,7 @@
                       onToggleFocus={platform.isPhone ? () => (isTerminalFocus = !isTerminalFocus) : undefined}
                       onSplitRight={() => handleSplitTerminal('horizontal')}
                       onSplitDown={() => handleSplitTerminal('vertical')}
+                      onUpdateHostCredentials={handleUpdateHostCredentials}
                     />
                   </div>
                 {/each}
@@ -2734,6 +2804,7 @@
     isOpen={isAddHostOpen}
     initialHost={editingHost}
     activeVaultId={activeVault?.id}
+    availableHosts={hosts}
     onClose={() => {
       isAddHostOpen = false;
       editingHost = null;

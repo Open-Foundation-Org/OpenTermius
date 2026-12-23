@@ -54,6 +54,8 @@ export interface HostConfig {
   identity_id?: string;
   key_id?: string;
   startup_snippet_id?: string;
+  jump_host_id?: string;
+  use_ssh_agent?: boolean;
   use_mosh?: boolean;
   serialPort?: string;
   baudRate?: number;
