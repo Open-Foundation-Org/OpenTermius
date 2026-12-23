@@ -23,16 +23,31 @@ import androidx.core.view.WindowInsetsCompat
 class AndroidClipboardBridge(private val activity: Activity) {
   @JavascriptInterface
   fun readText(): String {
-    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
-    val clip = cm.primaryClip ?: return ""
-    if (clip.itemCount == 0) return ""
-    return clip.getItemAt(0).coerceToText(activity)?.toString() ?: ""
+    val latch = java.util.concurrent.CountDownLatch(1)
+    var result = ""
+    activity.runOnUiThread {
+      try {
+        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        if (clip != null && clip.itemCount > 0) {
+          result = clip.getItemAt(0).coerceToText(activity)?.toString() ?: ""
+        }
+      } finally {
+        latch.countDown()
+      }
+    }
+    try {
+      latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+    } catch (_: InterruptedException) {}
+    return result
   }
 
   @JavascriptInterface
   fun writeText(text: String) {
-    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText("OpenTermius", text))
+    activity.runOnUiThread {
+      val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runOnUiThread
+      cm.setPrimaryClip(ClipData.newPlainText("OpenTermius", text))
+    }
   }
 
   @JavascriptInterface

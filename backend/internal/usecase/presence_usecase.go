@@ -202,10 +202,11 @@ func (p *PresenceUseCase) Heartbeat(
 		}
 	}
 
-	// Return pending remote requests targeted at this user (created in last 2 minutes)
+	// Return pending remote requests targeted at this user (expire stale pending after 10m; keep approved for 2h)
 	var pending []RemoteRequest
 	for id, req := range p.requests {
-		if now.Sub(req.CreatedAt) > 10*time.Minute {
+		age := now.Sub(req.CreatedAt)
+		if (req.Status == "pending" && age > 10*time.Minute) || (req.Status != "pending" && age > 2*time.Hour) {
 			delete(p.requests, id)
 			continue
 		}
@@ -249,6 +250,16 @@ func (p *PresenceUseCase) ListPresence(ctx context.Context, callerID uuid.UUID, 
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	// Pre-index approved requests for caller by sessionID to avoid O(D*S*R) scan
+	approvedBySession := make(map[string]*RemoteRequest)
+	for _, req := range p.requests {
+		if req.RequesterID == callerID && req.Status == "approved" {
+			if prev, ok := approvedBySession[req.SessionID]; !ok || req.Mode == "control" || prev.Mode != "control" {
+				approvedBySession[req.SessionID] = req
+			}
+		}
+	}
+
 	out := make([]DevicePresence, 0, len(p.devices))
 	for _, d := range p.devices {
 		isOnline := now.Sub(d.LastSeenAt) <= 35*time.Second
@@ -281,14 +292,9 @@ func (p *PresenceUseCase) ListPresence(ctx context.Context, callerID uuid.UUID, 
 				if viewers, ok := p.sessionViewers[s.SessionID]; ok && len(viewers) > 0 {
 					s.Viewers = append([]RelayParticipant(nil), viewers...)
 				}
-				for _, req := range p.requests {
-					if req.SessionID == s.SessionID && req.RequesterID == callerID && req.Status == "approved" {
-						s.ApprovedRequestID = req.ID
-						s.ApprovedMode = req.Mode
-						if req.Mode == "control" {
-							break
-						}
-					}
+				if req, ok := approvedBySession[s.SessionID]; ok {
+					s.ApprovedRequestID = req.ID
+					s.ApprovedMode = req.Mode
 				}
 				enriched = append(enriched, s)
 			}
@@ -445,8 +451,8 @@ func (p *PresenceUseCase) ValidateRelayJoin(sessionID string, userID uuid.UUID, 
 				}
 			}
 		}
-		// Allow session owner to pre-open relay before first heartbeat if unclaimed
-		return "host", true
+		// Reject unclaimed sessionIDs so another user cannot pre-claim/hijack a relay room
+		return "", false
 	}
 
 	req, exists := p.requests[requestID]

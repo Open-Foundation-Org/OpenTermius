@@ -159,6 +159,9 @@ func NewInviteRepository(pool *pgxpool.Pool) *InviteRepository {
 }
 
 func (r *InviteRepository) Create(ctx context.Context, inv *domain.UserInvite) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	const query = `
 		INSERT INTO user_invites (id, email, name, token_hash, invited_by, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -170,6 +173,9 @@ func (r *InviteRepository) Create(ctx context.Context, inv *domain.UserInvite) e
 }
 
 func (r *InviteRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.UserInvite, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	const query = `
 		SELECT id, email, name, token_hash, invited_by, expires_at, used_at, created_at
 		FROM user_invites
@@ -189,6 +195,9 @@ func (r *InviteRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.U
 }
 
 func (r *InviteRepository) GetByTokenHash(ctx context.Context, tokenHash string) (*domain.UserInvite, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	const query = `
 		SELECT id, email, name, token_hash, invited_by, expires_at, used_at, created_at
 		FROM user_invites
@@ -208,6 +217,9 @@ func (r *InviteRepository) GetByTokenHash(ctx context.Context, tokenHash string)
 }
 
 func (r *InviteRepository) MarkUsed(ctx context.Context, id uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	const query = `UPDATE user_invites SET used_at = CURRENT_TIMESTAMP WHERE id = $1 AND used_at IS NULL`
 	tag, err := r.pool.Exec(ctx, query, id)
 	if err != nil {
@@ -220,12 +232,18 @@ func (r *InviteRepository) MarkUsed(ctx context.Context, id uuid.UUID) error {
 }
 
 func (r *InviteRepository) MarkUnused(ctx context.Context, id uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	const query = `UPDATE user_invites SET used_at = NULL WHERE id = $1`
 	_, err := r.pool.Exec(ctx, query, id)
 	return err
 }
 
 func (r *InviteRepository) ListPending(ctx context.Context) ([]domain.UserInvite, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	const query = `
 		SELECT id, email, name, token_hash, invited_by, expires_at, used_at, created_at
 		FROM user_invites
@@ -252,6 +270,9 @@ func (r *InviteRepository) ListPending(ctx context.Context) ([]domain.UserInvite
 }
 
 func (r *InviteRepository) Delete(ctx context.Context, id uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	const query = `DELETE FROM user_invites WHERE id = $1`
 	tag, err := r.pool.Exec(ctx, query, id)
 	if err != nil {

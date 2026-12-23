@@ -88,6 +88,14 @@
       const items = await api.getVaultItems(targetVaultId);
       const tunnelItems = items.filter((item) => item.kind === 'tunnel');
 
+      let activeIds = new Set<string>();
+      try {
+        const ids = await api.tunnelListActive();
+        activeIds = new Set(ids);
+      } catch {
+        // Non-native / web mode
+      }
+
       const secret = api.getVaultSecret(targetVaultId);
       const loaded: TunnelConfig[] = [];
       for (const item of tunnelItems) {
@@ -104,7 +112,7 @@
             remoteHost: parsed.remoteHost || '127.0.0.1',
             remotePort: parsed.remotePort || 5432,
             autoConnect: parsed.autoConnect || false,
-            isActive: false
+            isActive: activeIds.has(item.id)
           });
         } else {
           loaded.push({
@@ -116,7 +124,7 @@
             localPort: 5432,
             remoteHost: '127.0.0.1',
             remotePort: 5432,
-            isActive: false
+            isActive: activeIds.has(item.id)
           });
         }
       }
@@ -171,20 +179,19 @@
 
     isSubmitting = true;
 
-    let targetVaultId = activeVaultId;
-    if (!targetVaultId) {
-      const vaults = await api.getVaults();
-      const primary = vaults.find((v) => v.type === 'personal') || vaults[0];
-      targetVaultId = primary?.id;
-    }
-
-    if (!targetVaultId) {
-      formError = 'Target vault not resolved. Please select a vault first.';
-      isSubmitting = false;
-      return;
-    }
-
     try {
+      let targetVaultId = activeVaultId;
+      if (!targetVaultId) {
+        const vaults = await api.getVaults();
+        const primary = vaults.find((v) => v.type === 'personal') || vaults[0];
+        targetVaultId = primary?.id;
+      }
+
+      if (!targetVaultId) {
+        formError = 'Target vault not resolved. Please select a vault first.';
+        return;
+      }
+
       const payload = {
         label: newLabel.trim(),
         type: newType,
@@ -266,6 +273,7 @@
     if (!targetVaultId) return;
 
     try {
+      await api.tunnelStop(id).catch(() => {});
       await api.deleteVaultItem(targetVaultId, id);
       tunnels = tunnels.filter((t) => t.id !== id);
       if (tunnels.length === 0) loadState = 'empty';

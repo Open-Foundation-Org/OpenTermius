@@ -8,11 +8,12 @@
     isOpen: boolean;
     initialHost?: any;
     activeVaultId?: string;
+    availableHosts?: any[];
     onClose: () => void;
     onSave: (host: any) => void | boolean | Promise<void | boolean>;
   }
 
-  let { isOpen, initialHost = null, activeVaultId, onClose, onSave }: Props = $props();
+  let { isOpen, initialHost = null, activeVaultId, availableHosts = [], onClose, onSave }: Props = $props();
   let isSaving = $state(false);
 
   let connectionType = $state<ConnectionType>('ssh');
@@ -36,6 +37,7 @@
   let passphrase = $state('');
   let showPassword = $state(false);
   let showPassphrase = $state(false);
+  let useSshAgent = $state(false);
   let useMosh = $state(false);
   let group = $state('Default');
   let tags = $state('');
@@ -159,6 +161,7 @@
         password = initialHost.password || '';
         privateKey = initialHost.privateKey || '';
         passphrase = initialHost.passphrase || '';
+        useSshAgent = Boolean(initialHost.useSshAgent);
         useMosh = !!initialHost.useMosh;
         group = initialHost.group || 'Default';
         tags = Array.isArray(initialHost.tags)
@@ -174,13 +177,15 @@
           proxyPort = initialHost.proxy.port || 1080;
         } else {
           proxyMode = 'none';
-          proxyJumpHostId = '';
+          proxyJumpHostId = initialHost.jumpHostId || '';
           proxyHost = '127.0.0.1';
           proxyPort = 1080;
         }
         showAdvanced = Boolean(
           (initialHost.group && initialHost.group !== 'Default') ||
-            (Array.isArray(initialHost.tags) && initialHost.tags.length > 0)
+            (Array.isArray(initialHost.tags) && initialHost.tags.length > 0) ||
+            initialHost.jumpHostId ||
+            initialHost.useSshAgent
         );
         if (connectionType === 'serial') {
           void scanSerialPorts();
@@ -202,6 +207,7 @@
         password = '';
         privateKey = '';
         passphrase = '';
+        useSshAgent = false;
         useMosh = false;
         group = 'Default';
         tags = '';
@@ -273,6 +279,8 @@
         password: authType === 'password' ? password : '',
         privateKey: authType === 'key' ? privateKey : '',
         passphrase: authType === 'key' ? passphrase : '',
+        jumpHostId: proxyJumpHostId || '',
+        useSshAgent,
         useMosh: false,
         group: group || 'Default',
         tags: tags
@@ -669,7 +677,7 @@
           onclick={() => (showAdvanced = !showAdvanced)}
           class="flex w-full items-center justify-between rounded-xl border border-[#22222e] bg-[#0e0e16] px-3 py-2.5 text-xs font-medium text-neutral-300 hover:text-white transition"
         >
-          <span>More Options (Folder, Tags)</span>
+          <span>More Options (Bastion, SSH Agent, Folder, Tags)</span>
           {#if showAdvanced}
             <ChevronDown class="h-4 w-4 text-emerald-400" />
           {:else}
@@ -701,6 +709,27 @@
                 />
               </div>
             </div>
+            {#if connectionType === 'ssh'}
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <div>
+                  <label for="host-jump" class="block text-neutral-400 text-[11px] mb-1">Jump Host (Bastion)</label>
+                  <select
+                    id="host-jump"
+                    bind:value={proxyJumpHostId}
+                    class="w-full rounded-xl border border-[#252535] bg-[#0e0e14] px-3 py-2 text-white outline-none focus:border-emerald-500"
+                  >
+                    <option value="">Direct connection (None)</option>
+                    {#each availableHosts.filter((h) => h.connectionType !== 'serial' && h.id !== initialHost?.id) as jh (jh.id)}
+                      <option value={jh.id}>{jh.label} ({jh.username}@{jh.address})</option>
+                    {/each}
+                  </select>
+                </div>
+                <label class="flex items-center gap-2 rounded-xl border border-[#252535] bg-[#0e0e14] px-3 py-2 text-neutral-300 cursor-pointer self-end">
+                  <input type="checkbox" bind:checked={useSshAgent} class="rounded border-[#303044] accent-emerald-500" />
+                  <span class="text-[11px]">Use local SSH Agent (SSH_AUTH_SOCK)</span>
+                </label>
+              </div>
+            {/if}
           </div>
         {/if}
 

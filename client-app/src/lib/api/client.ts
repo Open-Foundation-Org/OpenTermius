@@ -154,6 +154,7 @@ class ApiClient {
   private gatewayOnline: boolean = true;
   private isFlushing: boolean = false;
   private onSyncListeners: Set<(syncedCount: number) => void> = new Set();
+  private inFlightVaultItems: Map<string, Promise<ApiVaultItem[]>> = new Map();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -261,11 +262,13 @@ class ApiClient {
     this.isFlushing = true;
     let syncedCount = 0;
     const idMap = new Map<string, string>();
-    const remaining: SyncQueueOp[] = [];
+    const processedOps = new Set<SyncQueueOp>();
+    const retryOps: SyncQueueOp[] = [];
 
     try {
       for (let i = 0; i < queue.length; i++) {
         const op = queue[i];
+        processedOps.add(op);
         try {
           if (op.op === 'create') {
             const created = await this.request<ApiVaultItem>(`/vaults/${op.vaultId}/items`, {
@@ -302,13 +305,16 @@ class ApiClient {
           }
         } catch (err) {
           if (this.isNetworkError(err)) {
-            remaining.push(...queue.slice(i));
+            retryOps.push(...queue.slice(i));
             break;
           }
           // Non-network error (e.g. item already deleted): drop stale op
         }
       }
-      this.writeSyncQueue(remaining);
+      // Preserve any ops enqueued while this flush was awaiting network calls
+      const latestQueue = this.readSyncQueue();
+      const newlyAdded = latestQueue.slice(queue.length);
+      this.writeSyncQueue([...retryOps, ...newlyAdded]);
       if (syncedCount > 0) {
         this.onSyncListeners.forEach((cb) => cb(syncedCount));
       }
@@ -349,32 +355,41 @@ class ApiClient {
       });
     }
 
+    const { decryptVaultPayload, encryptVaultPayload } = await import('../crypto/vault');
     const existingItems = await this.request<ApiVaultItem[]>(`/vaults/${personalVault.id}/items`);
-    const existingKeys = new Set(existingItems.map((i) => `${i.kind}:${i.label}:${i.ciphertext}`));
+    const existingKeys = new Set(existingItems.map((i) => `${i.kind}:${i.label}`));
 
     let migratedCount = 0;
     for (const entry of localItemsByVault) {
+      const localSecret = localVaults.find((v) => v.id === entry.vaultId)?.encrypted_key;
       const remainingLocal: ApiVaultItem[] = [];
       for (const item of entry.items) {
-        const dedupeKey = `${item.kind}:${item.label}:${item.ciphertext}`;
-        if (!existingKeys.has(dedupeKey)) {
-          try {
-            await this.request<ApiVaultItem>(`/vaults/${personalVault.id}/items`, {
-              method: 'POST',
-              body: JSON.stringify({
-                kind: item.kind,
-                label: item.label,
-                ciphertext: item.ciphertext,
-                nonce: item.nonce
-              })
-            });
-            existingKeys.add(dedupeKey);
-            migratedCount++;
-          } catch (err) {
-            if (this.isNetworkError(err)) {
-              remainingLocal.push(item);
-            }
+        const dedupeKey = `${item.kind}:${item.label}`;
+        if (existingKeys.has(dedupeKey)) {
+          continue;
+        }
+        try {
+          // Decrypt using the standalone vault's key and re-encrypt with the Gateway personal vault's key
+          const plain = await decryptVaultPayload<unknown>(item.ciphertext, item.nonce, localSecret);
+          if (plain === null) {
+            // Preserve item locally rather than uploading undecryptable ciphertext or deleting user data
+            remainingLocal.push(item);
+            continue;
           }
+          const reEncrypted = await encryptVaultPayload(plain, personalVault.encrypted_key);
+          await this.request<ApiVaultItem>(`/vaults/${personalVault.id}/items`, {
+            method: 'POST',
+            body: JSON.stringify({
+              kind: item.kind,
+              label: item.label,
+              ciphertext: reEncrypted.ciphertext,
+              nonce: reEncrypted.nonce
+            })
+          });
+          existingKeys.add(dedupeKey);
+          migratedCount++;
+        } catch {
+          remainingLocal.push(item);
         }
       }
       if (remainingLocal.length === 0) {
@@ -445,10 +460,22 @@ class ApiClient {
     this.token = null;
     this.refreshToken = null;
     this.standalone = false;
+    this.inFlightVaultItems.clear();
     if (typeof window !== 'undefined') {
       nativeStore.removeItemSync('opentermius_jwt_token');
       nativeStore.removeItemSync('opentermius_refresh_token');
       nativeStore.removeItemSync('opentermius_mode');
+      nativeStore.removeItemSync(GW_USER_CACHE_KEY);
+      nativeStore.removeItemSync(GW_VAULTS_CACHE_KEY);
+      nativeStore.removeItemSync(GW_SYNC_QUEUE_KEY);
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(GW_ITEMS_CACHE_PREFIX)) keysToRemove.push(k);
+      }
+      for (const k of keysToRemove) {
+        nativeStore.removeItemSync(k);
+      }
     }
   }
 
@@ -646,9 +673,22 @@ class ApiClient {
       return items;
     }
     try {
-      await this.flushSyncQueue();
-      const allItems = await this.request<ApiVaultItem[]>(`/vaults/${vaultId}/items`);
-      this.writeGatewayItemsCache(vaultId, allItems);
+      let pending = this.inFlightVaultItems.get(vaultId);
+      if (!pending) {
+        pending = (async () => {
+          await this.flushSyncQueue();
+          const allItems = await this.request<ApiVaultItem[]>(`/vaults/${vaultId}/items`);
+          this.writeGatewayItemsCache(vaultId, allItems);
+          return allItems;
+        })();
+        this.inFlightVaultItems.set(vaultId, pending);
+        pending.finally(() => {
+          if (this.inFlightVaultItems.get(vaultId) === pending) {
+            this.inFlightVaultItems.delete(vaultId);
+          }
+        });
+      }
+      const allItems = await pending;
       return kind ? allItems.filter((i) => i.kind === kind) : allItems;
     } catch (err) {
       if (this.isNetworkError(err)) {
@@ -739,6 +779,7 @@ class ApiClient {
         await nativeStore.setItem(`opentermius_local_items_${vaultId}`, JSON.stringify(items));
         return items[idx];
       }
+      throw new Error('Item not found in local vault');
     }
     try {
       const updated = await this.request<ApiVaultItem>(`/vaults/${vaultId}/items/${itemId}`, {
@@ -978,16 +1019,12 @@ class ApiClient {
 
   async resolveRelayWsUrl(sessionId: string, role: 'host' | 'viewer', requestId?: string): Promise<string> {
     const wsBase = this.apiBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
-    try {
-      const issued = await this.createRelayTicket(sessionId, role, requestId);
-      if (issued?.ticket) {
-        const params = new URLSearchParams({ ticket: issued.ticket });
-        return `${wsBase}/relay/${encodeURIComponent(sessionId)}?${params.toString()}`;
-      }
-    } catch {
-      // Fallback to token query parameter if connecting to an older Gateway instance
+    const issued = await this.createRelayTicket(sessionId, role, requestId);
+    if (!issued?.ticket) {
+      throw new Error('Gateway failed to issue a one-time relay ticket.');
     }
-    return this.getRelayWsUrl(sessionId, role, requestId);
+    const params = new URLSearchParams({ ticket: issued.ticket });
+    return `${wsBase}/relay/${encodeURIComponent(sessionId)}?${params.toString()}`;
   }
 
   getRelayWsUrl(sessionId: string, role: 'host' | 'viewer', requestId?: string): string {
@@ -1039,11 +1076,13 @@ class ApiClient {
 
   async sftpDownloadBlob(config: SftpHostConfig, path: string): Promise<Blob> {
     const { invoke } = await import('@tauri-apps/api/core');
-    const bytes = await invoke<number[]>('sftp_read_bytes', {
+    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('sftp_read_bytes', {
       config: this.toNativeSftpConfig(config),
       path
     });
-    return new Blob([new Uint8Array(bytes)]);
+    if (raw instanceof ArrayBuffer) return new Blob([raw]);
+    if (raw instanceof Uint8Array) return new Blob([new Uint8Array(raw)]);
+    return new Blob([new Uint8Array(raw)]);
   }
 
   async sftpDownload(config: SftpHostConfig, path: string, filename: string): Promise<void> {
@@ -1112,6 +1151,16 @@ class ApiClient {
   async tunnelStop(tunnelId: string): Promise<void> {
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('tunnel_stop', { tunnelId });
+  }
+
+  async tunnelListActive(): Promise<string[]> {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<string[]>('tunnel_list_active');
+  }
+
+  async sshKbdInteractiveRespond(promptId: string, answers: string[] | null): Promise<void> {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('ssh_kbd_interactive_respond', { promptId, answers });
   }
 }
 

@@ -2,6 +2,16 @@
 
 import type { ConnectionType, SerialFlowControl, SerialParity } from '../types';
 
+export interface JumpHostPayload {
+  host: string;
+  port: number;
+  username: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+  useSshAgent?: boolean;
+}
+
 export interface TerminalHostConfig {
   connectionType?: ConnectionType;
   address: string;
@@ -11,6 +21,8 @@ export interface TerminalHostConfig {
   password?: string;
   privateKey?: string;
   passphrase?: string;
+  useSshAgent?: boolean;
+  jumpHost?: JumpHostPayload;
   serialPort?: string;
   baudRate?: number;
   dataBits?: 5 | 6 | 7 | 8;

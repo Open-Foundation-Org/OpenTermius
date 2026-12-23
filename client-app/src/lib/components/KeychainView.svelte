@@ -259,12 +259,7 @@
   }
 
   $effect(() => {
-    if (activeVaultId) {
-      loadKeys();
-    }
-  });
-
-  onMount(() => {
+    void activeVaultId;
     loadKeys();
   });
 </script>

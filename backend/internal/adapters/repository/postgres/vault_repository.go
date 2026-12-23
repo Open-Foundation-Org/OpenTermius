@@ -19,6 +19,9 @@ func NewVaultRepository(pool *pgxpool.Pool) *VaultRepository {
 }
 
 func (r *VaultRepository) Create(ctx context.Context, v *domain.Vault) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		INSERT INTO vaults (id, owner_id, name, type, encrypted_key, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -28,6 +31,9 @@ func (r *VaultRepository) Create(ctx context.Context, v *domain.Vault) error {
 }
 
 func (r *VaultRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Vault, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT id, owner_id, name, type, encrypted_key, created_at, updated_at
 		FROM vaults
@@ -49,6 +55,9 @@ func (r *VaultRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Va
 }
 
 func (r *VaultRepository) ListByUser(ctx context.Context, userID uuid.UUID) ([]domain.Vault, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT v.id, v.owner_id, v.name, v.type, v.encrypted_key, v.created_at, v.updated_at
 		FROM vaults v
@@ -72,10 +81,13 @@ func (r *VaultRepository) ListByUser(ctx context.Context, userID uuid.UUID) ([]d
 		v.Type = domain.VaultType(vType)
 		vaults = append(vaults, v)
 	}
-	return vaults, nil
+	return vaults, rows.Err()
 }
 
 func (r *VaultRepository) AddMember(ctx context.Context, m *domain.VaultMember) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		INSERT INTO vault_members (id, vault_id, user_id, role, encrypted_vault_key, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
@@ -87,6 +99,9 @@ func (r *VaultRepository) AddMember(ctx context.Context, m *domain.VaultMember) 
 }
 
 func (r *VaultRepository) GetMemberRole(ctx context.Context, vaultID, userID uuid.UUID) (domain.VaultRole, error) {
+	if r.pool == nil {
+		return "", errors.New("database not connected")
+	}
 	query := `
 		SELECT role
 		FROM vault_members
@@ -104,6 +119,9 @@ func (r *VaultRepository) GetMemberRole(ctx context.Context, vaultID, userID uui
 }
 
 func (r *VaultRepository) ListMembers(ctx context.Context, vaultID uuid.UUID) ([]domain.VaultMember, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT vm.id, vm.vault_id, vm.user_id, vm.role, vm.encrypted_vault_key, vm.created_at, u.name, u.email
 		FROM vault_members vm
@@ -127,19 +145,31 @@ func (r *VaultRepository) ListMembers(ctx context.Context, vaultID uuid.UUID) ([
 		m.Role = domain.VaultRole(role)
 		members = append(members, m)
 	}
-	return members, nil
+	return members, rows.Err()
 }
 
 func (r *VaultRepository) RemoveMember(ctx context.Context, vaultID, userID uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		DELETE FROM vault_members
 		WHERE vault_id = $1 AND user_id = $2
 	`
-	_, err := r.pool.Exec(ctx, query, vaultID, userID)
-	return err
+	tag, err := r.pool.Exec(ctx, query, vaultID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 func (r *VaultRepository) CreateItem(ctx context.Context, item *domain.VaultItem) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		INSERT INTO vault_items (id, vault_id, kind, label, ciphertext, nonce, version, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -151,6 +181,9 @@ func (r *VaultRepository) CreateItem(ctx context.Context, item *domain.VaultItem
 }
 
 func (r *VaultRepository) GetItemByID(ctx context.Context, vaultID, itemID uuid.UUID) (*domain.VaultItem, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	query := `
 		SELECT id, vault_id, kind, label, ciphertext, nonce, version, created_at, updated_at
 		FROM vault_items
@@ -172,6 +205,9 @@ func (r *VaultRepository) GetItemByID(ctx context.Context, vaultID, itemID uuid.
 }
 
 func (r *VaultRepository) ListItemsByVault(ctx context.Context, vaultID uuid.UUID, kind *domain.ItemKind) ([]domain.VaultItem, error) {
+	if r.pool == nil {
+		return nil, errors.New("database not connected")
+	}
 	var rows pgx.Rows
 	var err error
 
@@ -210,36 +246,63 @@ func (r *VaultRepository) ListItemsByVault(ctx context.Context, vaultID uuid.UUI
 		item.Kind = domain.ItemKind(itemKind)
 		items = append(items, item)
 	}
-	return items, nil
+	return items, rows.Err()
 }
 
 func (r *VaultRepository) UpdateItem(ctx context.Context, item *domain.VaultItem) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		UPDATE vault_items
 		SET label = $1, ciphertext = $2, nonce = $3, version = $4, updated_at = $5
 		WHERE id = $6 AND vault_id = $7
 	`
-	_, err := r.pool.Exec(ctx, query,
+	tag, err := r.pool.Exec(ctx, query,
 		item.Label, item.Ciphertext, item.Nonce, item.Version, item.UpdatedAt, item.ID, item.VaultID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 func (r *VaultRepository) DeleteItem(ctx context.Context, vaultID, itemID uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		DELETE FROM vault_items
 		WHERE vault_id = $1 AND id = $2
 	`
-	_, err := r.pool.Exec(ctx, query, vaultID, itemID)
-	return err
+	tag, err := r.pool.Exec(ctx, query, vaultID, itemID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 func (r *VaultRepository) MoveItem(ctx context.Context, sourceVaultID, targetVaultID, itemID uuid.UUID) error {
+	if r.pool == nil {
+		return errors.New("database not connected")
+	}
 	query := `
 		UPDATE vault_items
 		SET vault_id = $1, updated_at = NOW()
 		WHERE id = $2 AND vault_id = $3
 	`
-	_, err := r.pool.Exec(ctx, query, targetVaultID, itemID, sourceVaultID)
-	return err
+	tag, err := r.pool.Exec(ctx, query, targetVaultID, itemID, sourceVaultID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }

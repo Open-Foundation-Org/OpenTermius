@@ -74,7 +74,7 @@ func (u *SMTPUseCase) SendTestEmail(ctx context.Context, toEmail string) error {
 	testCfg := *cfg
 	testCfg.Enabled = true
 	body := "Hello,\n\nThis is a test email from your OpenTermius Gateway SMTP configuration.\nIf you received this message, email invites and notifications are ready to use.\n\n— OpenTermius Gateway\n"
-	return u.mailer.Send(&testCfg, toEmail, "OpenTermius Gateway — SMTP Test Email", body)
+	return u.mailer.Send(ctx, &testCfg, toEmail, "OpenTermius Gateway — SMTP Test Email", body)
 }
 
 // SendNotification sends a best-effort notification email if SMTP is enabled.
@@ -83,7 +83,7 @@ func (u *SMTPUseCase) SendNotification(ctx context.Context, toEmail, subject, bo
 	if err != nil || cfg == nil || !cfg.Enabled {
 		return nil
 	}
-	return u.mailer.Send(cfg, toEmail, subject, body)
+	return u.mailer.Send(ctx, cfg, toEmail, subject, body)
 }
 
 type InviteResult struct {
@@ -151,7 +151,7 @@ func (u *SMTPUseCase) CreateInvite(ctx context.Context, invitedBy uuid.UUID, ema
 			name,
 			inviteURL,
 		)
-		if err := u.mailer.Send(cfg, email, subject, body); err != nil {
+		if err := u.mailer.Send(ctx, cfg, email, subject, body); err != nil {
 			res.EmailErr = err.Error()
 		} else {
 			res.EmailSent = true

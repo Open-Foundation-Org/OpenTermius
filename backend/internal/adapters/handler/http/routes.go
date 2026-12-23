@@ -58,6 +58,9 @@ func (l *ipRateLimiter) allow(ip string) bool {
 		}
 		l.lastGC = now
 	}
+	if _, exists := l.hits[ip]; !exists && len(l.hits) >= 4096 {
+		return false
+	}
 
 	var recent []time.Time
 	for _, t := range l.hits[ip] {
@@ -221,8 +224,9 @@ func clientIP(req *http.Request) string {
 		host = req.RemoteAddr
 	}
 	remoteIP := net.ParseIP(host)
-	// Only trust proxy forwarding headers when connection originates from loopback or private proxy network
-	if remoteIP != nil && (remoteIP.IsLoopback() || remoteIP.IsPrivate()) {
+	trustProxy := strings.EqualFold(strings.TrimSpace(os.Getenv("TRUST_PROXY")), "true")
+	// Only trust proxy forwarding headers when explicitly enabled (TRUST_PROXY=true) or from loopback
+	if remoteIP != nil && (remoteIP.IsLoopback() || (trustProxy && remoteIP.IsPrivate())) {
 		if xri := strings.TrimSpace(req.Header.Get("X-Real-IP")); xri != "" {
 			if parsed := net.ParseIP(xri); parsed != nil {
 				return parsed.String()
@@ -281,8 +285,7 @@ func (r *Router) adminMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		user, err := r.authService.GetProfile(req.Context(), uid)
-		isAdmin := err == nil && user != nil &&
-			(strings.EqualFold(user.Role, "admin") || strings.EqualFold(strings.TrimSpace(user.Email), r.adminEmail))
+		isAdmin := err == nil && user != nil && strings.EqualFold(user.Role, "admin")
 		if !isAdmin {
 			writeJSONError(w, http.StatusForbidden, "gateway admin privileges required")
 			return

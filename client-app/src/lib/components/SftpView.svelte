@@ -26,6 +26,7 @@
   let isTransferring = $state(false);
   let transferStatus = $state<string | null>(null);
   let mobileActivePane = $state<'left' | 'right'>('right');
+  let lastAppliedInitialHostId = '';
 
   $effect(() => {
     if (!leftTargetId) {
@@ -35,7 +36,8 @@
         leftTargetId = hosts[0].id;
       }
     }
-    if (initialHostId && initialHostId !== rightTargetId) {
+    if (initialHostId && initialHostId !== lastAppliedInitialHostId) {
+      lastAppliedInitialHostId = initialHostId;
       rightTargetId = initialHostId;
     } else if (!rightTargetId && hosts.length > 0) {
       rightTargetId = hosts[0].id;
@@ -59,8 +61,10 @@
   async function readBytesFromTarget(targetId: string, filePath: string): Promise<Uint8Array> {
     if (targetId === 'local') {
       const { invoke } = await import('@tauri-apps/api/core');
-      const arr = await invoke<number[]>('local_fs_read_bytes', { path: filePath });
-      return new Uint8Array(arr);
+      const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('local_fs_read_bytes', { path: filePath });
+      if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+      if (raw instanceof Uint8Array) return raw;
+      return new Uint8Array(raw);
     }
     const cfg = hostConfigFor(targetId);
     if (!cfg) throw new Error('Source host not found');
@@ -176,11 +180,14 @@
   ) {
     if (!srcTarget || !dstTarget || !dstDir || entries.length === 0 || isTransferring) return;
 
+    const normPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
     const validEntries = entries.filter((item) => {
       if (srcTarget === dstTarget) {
-        if (dstDir === item.path || dstDir.startsWith(`${item.path}/`)) return false;
-        const parent = item.path.slice(0, item.path.lastIndexOf('/')) || '/';
-        if (parent === dstDir) return false;
+        const srcNorm = normPath(item.path);
+        const dstNorm = normPath(dstDir);
+        if (dstNorm === srcNorm || dstNorm.startsWith(`${srcNorm}/`)) return false;
+        const parent = srcNorm.slice(0, srcNorm.lastIndexOf('/')) || '/';
+        if (parent === dstNorm) return false;
       }
       return true;
     });

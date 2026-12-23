@@ -23,9 +23,15 @@ func main() {
 	loadEnvFile(".env", "../.env")
 
 	port := getEnv("SERVER_PORT", "8080")
+	appEnv := strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", getEnv("ENV", "development"))))
+	isProd := appEnv == "production" || appEnv == "prod"
 	dbURL := getEnv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/opentermius?sslmode=disable")
-	jwtSecret := getEnv("JWT_SECRET", "super-secret-opentermius-key-32-chars-long!")
-	if jwtSecret == "super-secret-opentermius-key-32-chars-long!" {
+	const defaultJWTSecret = "super-secret-opentermius-key-32-chars-long!"
+	jwtSecret := getEnv("JWT_SECRET", defaultJWTSecret)
+	if jwtSecret == defaultJWTSecret {
+		if isProd {
+			log.Fatalf("SECURITY ERROR: JWT_SECRET must be set to a strong random value in production!")
+		}
 		log.Println("SECURITY WARNING: JWT_SECRET is using the default fallback value. Set a strong random JWT_SECRET in .env!")
 	}
 
@@ -50,6 +56,10 @@ func main() {
 	pool, err := pgxpool.NewWithConfig(connectCtx, poolConfig)
 	if err != nil {
 		log.Printf("Warning: Failed to connect to database immediately (%v). Running in bootstrap mode.", err)
+	} else if pingErr := pool.Ping(connectCtx); pingErr != nil {
+		log.Printf("Warning: Database ping failed (%v). Running in bootstrap mode.", pingErr)
+		pool.Close()
+		pool = nil
 	} else {
 		defer pool.Close()
 		log.Println("Database connection pool initialized.")
@@ -72,7 +82,11 @@ func main() {
 	// 3b. Ensure Default Gateway Admin Account Exists
 	if pool != nil {
 		adminEmail := getEnv("DEFAULT_ADMIN_EMAIL", "admin@opentermius.local")
-		adminPass := getEnv("DEFAULT_ADMIN_PASSWORD", "OpenTermius2026!")
+		const defaultAdminPass = "OpenTermius2026!"
+		adminPass := getEnv("DEFAULT_ADMIN_PASSWORD", defaultAdminPass)
+		if isProd && adminPass == defaultAdminPass {
+			log.Fatalf("SECURITY ERROR: DEFAULT_ADMIN_PASSWORD must be overridden in production!")
+		}
 		adminName := getEnv("DEFAULT_ADMIN_NAME", "Gateway Admin")
 		if _, _, _, err := authUC.Register(ctx, adminEmail, adminPass, adminName); err == nil {
 			log.Printf("Seeded default Gateway Admin user: %s", adminEmail)
